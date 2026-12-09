@@ -2,6 +2,11 @@ name: Build Client Apps (Windows, Android, macOS, iOS, Linux)
 
 on:
   workflow_dispatch:
+    inputs:
+      macos_only:
+        description: Build only the macOS DMG for acceptance
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -12,6 +17,7 @@ permissions:
 jobs:
   build-windows:
     name: Build Windows MSI Installer
+    if: github.event_name != 'workflow_dispatch' || !inputs.macos_only
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -92,6 +98,7 @@ jobs:
 
   build-android:
     name: Build Android APK
+    if: github.event_name != 'workflow_dispatch' || !inputs.macos_only
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -165,23 +172,48 @@ jobs:
 
       - name: Build macOS Application and DMG
         run: |
+          set -euo pipefail
           flutter pub get
           flutter test test/link_host_session_test.dart test/link_number_matching_test.dart test/link_key_messages_test.dart test/link_host_readiness_test.dart test/link_ice_configuration_test.dart test/link_session_control_test.dart test/link_archive_test.dart
           mkdir -p build
           TAG_VER="${GITHUB_REF_NAME#v}"
-          (cd windows/link_agent && go test ./... && go vet ./... && go build -trimpath -ldflags="-linkmode=external -s -w -X main.unixAgentVersion=${TAG_VER}" -o ../../build/macos-link-agent ./cmd/link-agent)
-          (cd macos/link_worker && swift test && swift build -c release)
+          (
+            cd windows/link_agent
+            go test ./...
+            go vet ./...
+            for arch in arm64 amd64; do
+              GOOS=darwin GOARCH="$arch" CGO_ENABLED=1 go build -trimpath \
+                -ldflags="-linkmode=external -s -w -X main.unixAgentVersion=${TAG_VER}" \
+                -o "../../build/macos-link-agent-$arch" ./cmd/link-agent
+            done
+          )
+          lipo -create build/macos-link-agent-arm64 build/macos-link-agent-amd64 -o build/macos-link-agent
+          (
+            cd macos/link_worker
+            swift test
+            for arch in arm64 x86_64; do
+              target="$arch-apple-macosx13.0"
+              swift build -c release --triple "$target" --product link-worker-darwin
+              worker_dir="$(swift build -c release --triple "$target" --show-bin-path)"
+              install -m 755 "$worker_dir/link-worker-darwin" "../../build/macos-link-worker-$arch"
+            done
+          )
+          lipo -create build/macos-link-worker-arm64 build/macos-link-worker-x86_64 -o build/macos-link-worker
           flutter build macos --release --no-tree-shake-icons --obfuscate --split-debug-info=build/macos_symbols
-          install -m 755 build/macos-link-agent 'build/macos/Build/Products/Release/Ligament 2FA.app/Contents/MacOS/link-agent'
-          install -m 755 macos/link_worker/.build/release/link-worker-darwin 'build/macos/Build/Products/Release/Ligament 2FA.app/Contents/MacOS/link-worker-darwin'
-          helper_dir='build/macos/Build/Products/Release/Ligament 2FA.app/Contents/Helpers/LinkWorker.app/Contents'
+          app_path='build/macos/Build/Products/Release/Ligament 2FA.app'
+          macos_dir="$app_path/Contents/MacOS"
+          helper_dir="$app_path/Contents/Helpers/LinkWorker.app/Contents"
+          install -m 755 build/macos-link-agent "$macos_dir/link-agent"
+          install -m 755 build/macos-link-worker "$macos_dir/link-worker-darwin"
           mkdir -p "$helper_dir/MacOS"
           cp macos/link_worker/Info.plist "$helper_dir/Info.plist"
-          install -m 755 macos/link_worker/.build/release/link-worker-darwin "$helper_dir/MacOS/link-worker-darwin"
-          codesign --force --sign - 'build/macos/Build/Products/Release/Ligament 2FA.app/Contents/MacOS/link-agent'
-          codesign --force --sign - 'build/macos/Build/Products/Release/Ligament 2FA.app/Contents/MacOS/link-worker-darwin'
-          codesign --force --sign - "$helper_dir/MacOS/link-worker-darwin"
-          app_path='build/macos/Build/Products/Release/Ligament 2FA.app'
+          install -m 755 build/macos-link-worker "$helper_dir/MacOS/link-worker-darwin"
+          for executable in "$macos_dir/link-agent" "$macos_dir/link-worker-darwin" "$helper_dir/MacOS/link-worker-darwin"; do
+            echo "$executable: $(lipo "$executable" -archs)"
+            lipo -verify_arch x86_64 "$executable"
+            lipo -verify_arch arm64 "$executable"
+            codesign --force --sign - "$executable"
+          done
           # Flutter signs the app before Link's agent and LaunchAgent files are
           # injected. Re-seal the complete bundle so the DMG is not corrupted.
           # Ad-hoc signing is integrity-only; public macOS distribution still
@@ -200,6 +232,7 @@ jobs:
 
   build-ios:
     name: Build iOS IPA
+    if: github.event_name != 'workflow_dispatch' || !inputs.macos_only
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -371,6 +404,7 @@ jobs:
 
   build-linux:
     name: Build Linux Packages (.deb, .rpm, .tar.gz)
+    if: github.event_name != 'workflow_dispatch' || !inputs.macos_only
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
