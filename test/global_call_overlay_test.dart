@@ -29,6 +29,7 @@ void main() {
     setUp(() {
       manager = CallSessionManager.instance;
       manager.endCall();
+      manager.onSendSignal = (target, chatId, signal) => true;
     });
 
     tearDown(() {
@@ -39,6 +40,7 @@ void main() {
         (tester) async {
       manager.startCall(
         chatId: 'c-test-1',
+        targetUserId: 'peer-42',
         chatTitle: 'Лигоров Кирилл Михайлович',
         isVideo: false,
       );
@@ -65,6 +67,7 @@ void main() {
         (tester) async {
       manager.startCall(
         chatId: 'c-test-2',
+        targetUserId: 'peer-42',
         chatTitle: 'Лигоров Кирилл Михайлович',
         isVideo: false,
       );
@@ -88,6 +91,7 @@ void main() {
     testWidgets('Escape key ends outgoing call in fullscreen overlay', (tester) async {
       manager.startCall(
         chatId: 'c-test-3',
+        targetUserId: 'peer-42',
         chatTitle: 'Лигоров Кирилл Михайлович',
         isVideo: false,
       );

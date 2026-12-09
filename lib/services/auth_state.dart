@@ -1109,6 +1109,47 @@ class AuthState extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool _handleChatCallNotification(Map<String, dynamic> message) {
+    final nested = message['data'];
+    final data = nested is Map ? nested : message;
+    final type = data['type'];
+    if (type != 'incoming_call' && type != 'call_dismiss') return false;
+
+    final manager = CallSessionManager.instance;
+    final chatId = data['chat_id']?.toString() ?? '';
+    final callId = (data['call_id'] ?? message['call_id'])?.toString();
+    if (type == 'call_dismiss') {
+      // Push dismiss is broadcast to every device, including the one that answered.
+      if (manager.status == CallStatus.incoming && callId != null && callId.isNotEmpty &&
+          manager.currentCallId == callId && manager.chatId == chatId) {
+        manager.handleCancel(reason: data['reason']?.toString() ?? '');
+      }
+      return true;
+    }
+
+    final expiresAt = int.tryParse(data['expires_at']?.toString() ?? '');
+    if (expiresAt != null && expiresAt > 0 &&
+        expiresAt <= DateTime.now().millisecondsSinceEpoch ~/ 1000) {
+      return true;
+    }
+    if (api != null) ChatService.instance.ensureConnected(api!);
+    if (manager.status != CallStatus.idle) return true;
+    final caller = data['caller']?.toString() ?? (isRu ? 'Сотрудник' : 'Caller');
+    final isVideo = data['is_video'] == true || data['is_video'] == 'true';
+    alert.triggerIncomingCallNotification(caller: caller, isVideo: isVideo, chatId: chatId);
+    if (CallKitService.instance.isSupported) {
+      manager.prepareIncomingCall(
+        chatId: chatId,
+        callerName: caller,
+        callerId: data['caller_id']?.toString() ?? '',
+        isVideo: isVideo,
+        callId: callId,
+        expiresAt: expiresAt,
+      );
+    }
+    return true;
+  }
+
   void _setupServices() {
     // Локальные биндинги вместо `!`: между присвоениями и вызовами ниже
     // есть await'ы (logout может сбросить поля параллельно).
@@ -1138,33 +1179,11 @@ class AuthState extends ChangeNotifier {
     };
 
     ws.onNotification = (msg) {
-      final data = msg['data'];
-      if (data is Map && data['type'] == 'incoming_call') {
-        final caller = data['caller']?.toString() ?? (isRu ? 'Сотрудник' : 'Caller');
-        final isVideo = data['is_video'] == true || data['is_video'] == 'true';
-        final chatId = data['chat_id']?.toString() ?? '';
-        final callId = (data['call_id'] ?? msg['call_id'])?.toString();
-        if (api != null) {
-          ChatService.instance.ensureConnected(api!);
-        }
-        alert.triggerIncomingCallNotification(
-          caller: caller,
-          isVideo: isVideo,
-          chatId: chatId,
-        );
-        if (CallKitService.instance.isSupported &&
-            CallSessionManager.instance.status == CallStatus.idle) {
-          CallSessionManager.instance.prepareIncomingCall(
-            chatId: chatId,
-            callerName: caller,
-            isVideo: isVideo,
-            callId: callId,
-          );
-        }
+      if (_handleChatCallNotification(msg)) {
         notifyListeners();
         return;
       }
-
+      final data = msg['data'];
       if (data is Map && (data['type'] == 'chat_unread' || data['type'] == 'chat_message')) {
         final unreadCount = int.tryParse(data['total_unread']?.toString() ?? '') ?? 1;
         final chatId = data['chat_id']?.toString() ?? '';
@@ -1220,32 +1239,8 @@ class AuthState extends ChangeNotifier {
       push.onPushToken!(push.pushToken!);
     }
     push.onRemoteNotification = (prompt) {
+      if (_handleChatCallNotification(prompt)) return;
       final data = prompt['data'];
-      if (data is Map && data['type'] == 'incoming_call') {
-        final caller = data['caller']?.toString() ?? (isRu ? 'Сотрудник' : 'Caller');
-        final isVideo = data['is_video'] == true || data['is_video'] == 'true';
-        final chatId = data['chat_id']?.toString() ?? '';
-        final callId = (data['call_id'] ?? prompt['call_id'])?.toString();
-        if (api != null) {
-          ChatService.instance.ensureConnected(api!);
-        }
-        alert.triggerIncomingCallNotification(
-          caller: caller,
-          isVideo: isVideo,
-          chatId: chatId,
-        );
-        if (CallKitService.instance.isSupported &&
-            CallSessionManager.instance.status == CallStatus.idle) {
-          CallSessionManager.instance.prepareIncomingCall(
-            chatId: chatId,
-            callerName: caller,
-            isVideo: isVideo,
-            callId: callId,
-          );
-        }
-        return;
-      }
-
       if (data is Map && (data['type'] == 'chat_unread' || data['type'] == 'chat_message')) {
         final unreadCount = int.tryParse(data['total_unread']?.toString() ?? '') ?? 1;
         final chatId = data['chat_id']?.toString() ?? '';

@@ -10,6 +10,7 @@ void main() {
     setUp(() {
       ChatService.instance.resetForTest();
       CallSessionManager().endCall();
+      CallSessionManager().onSendSignal = (target, chatId, signal) => true;
     });
     test('initial state is idle and hidden', () {
       final manager = CallSessionManager();
@@ -24,6 +25,7 @@ void main() {
       final manager = CallSessionManager();
       manager.startCall(
         chatId: 'c-test',
+        targetUserId: 'peer-42',
         chatTitle: 'Команда Архитектуры',
         isVideo: true,
       );
@@ -35,10 +37,59 @@ void main() {
       expect(manager.isVideo, isTrue);
     });
 
+    test('blank recipient or chat never starts an outgoing call', () {
+      final manager = CallSessionManager.instance;
+      for (final (chatId, userId) in [('room', ''), ('room', '  '), ('', 'user')]) {
+        manager.startCall(chatId: chatId, chatTitle: 'Alex', targetUserId: userId, isVideo: true);
+        expect(manager.currentCallId, isEmpty);
+        expect(manager.status, CallStatus.idle);
+      }
+    });
+
+    test('push expiry is checked before reporting, and early decline uses the server caller ID', () {
+      final manager = CallSessionManager.instance;
+      final signals = <Map<String, dynamic>>[];
+      manager.onSendSignal = (target, chatId, payload) {
+        signals.add({'target': target, 'chat': chatId, ...payload});
+        return true;
+      };
+      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      expect(manager.prepareIncomingCall(chatId: 'room', callerName: 'Alex', isVideo: false,
+          callId: 'expired', expiresAt: now - 1), isEmpty);
+      expect(manager.status, CallStatus.idle);
+      manager.prepareIncomingCall(chatId: 'room', callerName: 'Alex', callerId: 'caller-42',
+          isVideo: false, callId: 'incoming-42', expiresAt: now + 30);
+      manager.rejectIncomingCall();
+      expect(signals, [{'target': 'caller-42', 'chat': 'room', 'type': 'rejected', 'call_id': 'incoming-42'}]);
+    });
+
+    test('accepting a push before the offer keeps the same call when own ID sorts after the peer', () async {
+      final manager = CallSessionManager.instance;
+      ChatService.instance.setCurrentUser('zoe');
+      final signals = <Map<String, dynamic>>[];
+      manager.onSendSignal = (target, chat, signal) {
+        signals.add(signal);
+        return true;
+      };
+      manager.prepareIncomingCall(chatId: 'room', callerName: 'Alice', callerId: 'alice',
+          isVideo: false, callId: 'push-1');
+      await manager.acceptIncomingCall();
+      manager.handleIncomingOffer(fromUser: 'alice', chatId: 'room',
+          offerPayload: {'call_id': 'stale', 'sdp': 'v=0'});
+      expect(signals.single['type'], 'busy');
+      expect(signals.single['call_id'], 'stale');
+      manager.handleIncomingOffer(fromUser: 'alice', chatId: 'room',
+          offerPayload: {'call_id': 'push-1', 'sdp': 'v=0'});
+      expect(signals.last, {'type': 'ringing', 'call_id': 'push-1'});
+      expect(manager.currentCallId, 'push-1');
+      manager.endCall(notifyPeer: false);
+    });
+
     test('setPip toggles between fullscreen and pip without ending call', () {
       final manager = CallSessionManager();
       manager.startCall(
         chatId: 'c-test',
+        targetUserId: 'peer-42',
         chatTitle: 'Команда Архитектуры',
         isVideo: true,
       );
@@ -55,6 +106,7 @@ void main() {
       final manager = CallSessionManager();
       manager.startCall(
         chatId: 'c-test',
+        targetUserId: 'peer-42',
         chatTitle: 'Команда',
         isVideo: false,
       );
@@ -69,6 +121,7 @@ void main() {
       final manager = CallSessionManager();
       manager.startCall(
         chatId: 'c-test',
+        targetUserId: 'peer-42',
         chatTitle: 'Тест',
         isVideo: true,
       );
@@ -86,6 +139,7 @@ void main() {
       final manager = CallSessionManager();
       manager.startCall(
         chatId: 'c-audio',
+        targetUserId: 'peer-42',
         chatTitle: 'Аудио Тест',
         isVideo: false,
       );
@@ -102,6 +156,7 @@ void main() {
       // Для видеозвонка по умолчанию громкая связь
       manager.startCall(
         chatId: 'c-video',
+        targetUserId: 'peer-42',
         chatTitle: 'Видео Тест',
         isVideo: true,
       );
@@ -113,6 +168,7 @@ void main() {
       final manager = CallSessionManager();
       manager.startCall(
         chatId: 'c-signals',
+        targetUserId: 'peer-42',
         chatTitle: 'Сигналинг',
         isVideo: false,
       );
@@ -130,6 +186,7 @@ void main() {
       // Новый звонок: абонент оффлайн
       manager.startCall(
         chatId: 'c-offline',
+        targetUserId: 'peer-42',
         chatTitle: 'Оффлайн',
         isVideo: false,
       );
@@ -242,6 +299,7 @@ void main() {
       final manager = CallSessionManager();
       manager.startCall(
         chatId: 'c-rec',
+        targetUserId: 'peer-42',
         chatTitle: 'Запись звонка',
         isVideo: false,
       );
@@ -329,6 +387,7 @@ void main() {
       final signals = <(String, String, Map<String, dynamic>)>[];
       manager.onSendSignal = (target, chatId, payload) {
         signals.add((target, chatId, payload));
+        return true;
       };
 
       // 1. Third-party collision during outgoing call -> busy

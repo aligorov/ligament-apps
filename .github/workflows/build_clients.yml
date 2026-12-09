@@ -6,6 +6,9 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
   build-windows:
     name: Build Windows MSI Installer
@@ -82,6 +85,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ligament-2FA-Windows-MSI
+          if-no-files-found: error
           path: |
             dist/Ligament-2FA-Windows-x64.msi
             dist/Ligament-Endpoint-Windows-x64.msi
@@ -137,6 +141,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ligament-2FA-Android-APK
+          if-no-files-found: error
           path: dist/Ligament-2FA.apk
 
   build-macos:
@@ -190,6 +195,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ligament-2FA-macOS-DMG
+          if-no-files-found: error
           path: dist/Ligament-2FA-macOS.dmg
 
   build-ios:
@@ -205,18 +211,163 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Build iOS Application and IPA
+      - name: Build iOS IPA for acceptance
+        id: ipa
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
         run: |
-          flutter pub get
-          flutter build ios --release --no-codesign --no-tree-shake-icons --obfuscate --split-debug-info=build/ios_symbols
-          chmod +x scripts/build_ios.sh
-          ./scripts/build_ios.sh
+          set -euo pipefail
+          if [[ -z "$BUILD_CERTIFICATE_BASE64" && -z "$BUILD_PROVISION_PROFILE_BASE64" && -z "$P12_PASSWORD" ]]; then
+            echo '::warning::iOS signing secrets are absent. The unsigned IPA is for inspection only and cannot be installed on a stock iPhone.'
+            bash scripts/build_ios.sh
+            mv dist/Ligament-2FA.ipa dist/Ligament-2FA-iOS-unsigned.ipa
+            echo 'signed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "$BUILD_CERTIFICATE_BASE64" || -z "$BUILD_PROVISION_PROFILE_BASE64" ]]; then
+            echo '::error::Configure both BUILD_CERTIFICATE_BASE64 and BUILD_PROVISION_PROFILE_BASE64.'
+            exit 1
+          fi
 
-      - name: Upload iOS IPA Artifact
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/ligament-ios.XXXXXXXX")
+          keychain="$work/acceptance.keychain-db"
+          profile_path=''
+          cleanup() {
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            if [[ -n "$profile_path" ]]; then rm -f "$profile_path"; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          printf '%s' "$BUILD_CERTIFICATE_BASE64" | base64 -D > "$work/certificate.p12"
+          printf '%s' "$BUILD_PROVISION_PROFILE_BASE64" | base64 -D > "$work/device.mobileprovision"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$work/certificate.p12" -P "$P12_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          security find-identity -v -p codesigning "$keychain" > "$work/identities"
+          security cms -D -i "$work/device.mobileprovision" > "$work/profile.plist"
+          rm -f "$work/certificate.p12"
+          unset BUILD_CERTIFICATE_BASE64 BUILD_PROVISION_PROFILE_BASE64 P12_PASSWORD
+
+          python3 - "$work" <<'PY'
+          import datetime
+          import hashlib
+          import pathlib
+          import plistlib
+          import sys
+          import uuid
+
+          work = pathlib.Path(sys.argv[1])
+          bundle_id = "com.ligament.twofa.ligamentAuthenticator"
+          profile = plistlib.loads((work / "profile.plist").read_bytes())
+          allowed = profile["Entitlements"]
+          requested = plistlib.loads(pathlib.Path("ios/Runner/Runner.entitlements").read_bytes())
+          team = profile["TeamIdentifier"][0]
+          profile_id = str(uuid.UUID(profile["UUID"])).upper()
+          if profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
+              sys.exit("The iOS provisioning profile is expired.")
+          if not profile.get("ProvisionedDevices"):
+              sys.exit("Use Development or Ad Hoc with the acceptance iPhones included in ProvisionedDevices.")
+          allowed_app = allowed["application-identifier"]
+          if not any(allowed_app == f"{prefix}.{bundle_id}" for prefix in profile["ApplicationIdentifierPrefix"]):
+              sys.exit("The provisioning profile is for a different bundle identifier.")
+          groups_key = "com.apple.security.application-groups"
+          if not set(requested.get(groups_key, ())) <= set(allowed.get(groups_key, ())):
+              sys.exit("The provisioning profile does not allow Runner's app groups.")
+          method = "debugging" if allowed.get("get-task-allow") else "release-testing"
+          expected_push = "development" if method == "debugging" else "production"
+          if allowed.get("aps-environment") != expected_push:
+              sys.exit("The provisioning profile does not authorize the expected APNs environment.")
+          installed = (work / "identities").read_text()
+          candidates = (hashlib.sha1(certificate).hexdigest().upper() for certificate in profile["DeveloperCertificates"])
+          identity = next((value for value in candidates if value in installed), None)
+          if identity is None:
+              sys.exit("The imported certificate and private key do not match the provisioning profile.")
+          for filename, value in (
+              ("profile-id", profile_id), ("team", team), ("identity", identity), ("push", expected_push),
+          ):
+              (work / filename).write_text(value)
+          requested["aps-environment"] = expected_push
+          (work / "Acceptance.entitlements").write_bytes(plistlib.dumps(requested))
+          (work / "ExportOptions.plist").write_bytes(plistlib.dumps({
+              "method": method, "signingStyle": "manual", "teamID": team,
+              "signingCertificate": identity, "provisioningProfiles": {bundle_id: profile_id},
+              "manageAppVersionAndBuildNumber": False,
+          }))
+          PY
+
+          profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "$profiles"
+          profile_path="$profiles/$(cat "$work/profile-id").mobileprovision"
+          cp "$work/device.mobileprovision" "$profile_path"
+          # Set signing only on the app target in the disposable CI checkout.
+          gem install --no-document --install-dir "$work/gems" xcodeproj --version 1.27.0
+          ruby - "$work" <<'RUBY'
+          work = ARGV.fetch(0)
+          require "rubygems"
+          Gem.paths = {"GEM_HOME" => "#{work}/gems", "GEM_PATH" => "#{work}/gems"}
+          require "xcodeproj"
+          project = Xcodeproj::Project.open("ios/Runner.xcodeproj")
+          app = project.targets.find { |target| target.name == "Runner" }
+          release = app.build_configurations.find { |config| config.name == "Release" }.build_settings
+          release["CODE_SIGN_STYLE"] = "Manual"
+          release["DEVELOPMENT_TEAM"] = File.read("#{work}/team")
+          release["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = File.read("#{work}/identity")
+          release["PROVISIONING_PROFILE_SPECIFIER"] = File.read("#{work}/profile-id")
+          release["CODE_SIGN_ENTITLEMENTS"] = "#{work}/Acceptance.entitlements"
+          project.save
+          RUBY
+          flutter build ipa --release --no-tree-shake-icons --obfuscate \
+            --split-debug-info=build/ios_symbols --export-options-plist="$work/ExportOptions.plist"
+
+          shopt -s nullglob
+          packages=(build/ios/ipa/*.ipa)
+          [[ ${#packages[@]} -eq 1 ]]
+          ditto -x -k "${packages[0]}" "$work/export"
+          app="$work/export/Payload/Runner.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          security cms -D -i "$app/embedded.mobileprovision" > "$work/exported-profile.plist"
+          codesign -d --entitlements :- "$app" > "$work/signed-entitlements.plist"
+          python3 - "$work" <<'PY'
+          import pathlib
+          import plistlib
+          import sys
+
+          work = pathlib.Path(sys.argv[1])
+          signed = plistlib.loads((work / "signed-entitlements.plist").read_bytes())
+          profile = plistlib.loads((work / "exported-profile.plist").read_bytes())
+          if profile["UUID"].upper() != (work / "profile-id").read_text():
+              sys.exit("The exported IPA contains an unexpected provisioning profile.")
+          if signed.get("application-identifier") != profile["Entitlements"]["application-identifier"]:
+              sys.exit("The exported IPA signature has an unexpected application-identifier.")
+          if signed.get("aps-environment") != (work / "push").read_text():
+              sys.exit("The exported IPA has an unexpected APNs entitlement.")
+          PY
+          mkdir -p dist
+          cp "${packages[0]}" dist/Ligament-2FA.ipa
+          echo 'signed=true' >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed iOS IPA
+        if: steps.ipa.outputs.signed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ligament-2FA-iOS-IPA
           path: dist/Ligament-2FA.ipa
+          if-no-files-found: error
+
+      - name: Upload unsigned iOS IPA for inspection
+        if: steps.ipa.outputs.signed == 'false'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Ligament-2FA-iOS-unsigned-inspection
+          path: dist/Ligament-2FA-iOS-unsigned.ipa
+          if-no-files-found: error
 
   build-linux:
     name: Build Linux Packages (.deb, .rpm, .tar.gz)
@@ -269,24 +420,27 @@ jobs:
         with:
           name: Ligament-2FA-Linux-DEB
           path: dist/Ligament-2FA-Linux-amd64.deb
+          if-no-files-found: error
 
       - name: Upload Linux RPM Artifact (РЕД ОС, Alt Linux, Fedora, RHEL)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ligament-2FA-Linux-RPM
           path: dist/Ligament-2FA-Linux-x86_64.rpm
+          if-no-files-found: error
 
       - name: Upload Linux Tarball Artifact (Universal Portable)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ligament-2FA-Linux-Tarball
           path: dist/Ligament-2FA-Linux-x86_64.tar.gz
+          if-no-files-found: error
 
   create-release:
     name: Create GitHub Release & Upload Binaries
     needs: [build-windows, build-android, build-macos, build-ios, build-linux]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
@@ -301,7 +455,7 @@ jobs:
       - name: Organize release assets and compute checksums
         run: |
           mkdir -p release_assets
-          find artifacts -type f \( -name "*.msi" -o -name "*.apk" -o -name "*.dmg" -o -name "*.ipa" -o -name "*.zip" -o -name "*.deb" -o -name "*.rpm" -o -name "*.tar.gz" \) -exec cp {} release_assets/ \;
+          find artifacts -type f \( -name "*.msi" -o -name "*.apk" -o -name "*.dmg" -o -name "Ligament-2FA.ipa" -o -name "*.zip" -o -name "*.deb" -o -name "*.rpm" -o -name "*.tar.gz" \) -exec cp {} release_assets/ \;
           cd release_assets
           sha256sum * > SHA256SUMS.txt
           ls -la

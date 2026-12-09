@@ -42,9 +42,11 @@ class CallSessionManager extends ChangeNotifier {
     };
 
     CallKitService.instance.onCallAccepted = (uuid) {
+      if (uuid.isNotEmpty && uuid.toLowerCase() != _currentCallId.toLowerCase()) return;
       acceptIncomingCall();
     };
     CallKitService.instance.onCallEnded = (uuid) {
+      if (uuid.isNotEmpty && uuid.toLowerCase() != _currentCallId.toLowerCase()) return;
       if (_status == CallStatus.incoming) {
         rejectIncomingCall();
       } else if (_status != CallStatus.idle) {
@@ -71,6 +73,8 @@ class CallSessionManager extends ChangeNotifier {
   factory CallSessionManager() => instance;
 
   String _currentCallId = '';
+  // Legacy offers may only have a locally generated CallKit UUID.
+  String _signalingCallId = '';
   bool _callKitReported = false;
   bool _isAcceptingCall = false;
   String get currentCallId => _currentCallId;
@@ -202,12 +206,12 @@ class CallSessionManager extends ChangeNotifier {
     _outgoingCandidateBatch.clear();
 
     if (candidates.length == 1) {
-      onSendSignal?.call(_targetUserId, _chatId, {
+      _sendCurrentSignal({
         'type': 'candidate',
         'candidate': candidates[0],
       });
     } else {
-      onSendSignal?.call(_targetUserId, _chatId, {
+      _sendCurrentSignal({
         'type': 'candidates',
         'candidates': candidates,
       });
@@ -271,8 +275,14 @@ class CallSessionManager extends ChangeNotifier {
     required String callerName,
     required bool isVideo,
     String? callId,
+    String callerId = '',
+    int? expiresAt,
   }) {
     if (_status == CallStatus.idle) {
+      final ringWindow = _ringWindow(expiresAt);
+      if (ringWindow == Duration.zero) return '';
+      _targetUserId = callerId;
+      _signalingCallId = callId ?? '';
       _currentCallId = (callId != null && callId.isNotEmpty) ? callId : _generateCallId();
       _callKitReported = false;
       _isAcceptingCall = false;
@@ -284,8 +294,8 @@ class CallSessionManager extends ChangeNotifier {
       _status = CallStatus.incoming;
       _displayMode = CallDisplayMode.fullscreen;
       _ringTimeout?.cancel();
-      _ringTimeout = Timer(const Duration(seconds: 55), () {
-        if (_status == CallStatus.incoming) {
+      _ringTimeout = Timer(ringWindow, () {
+        if (_status == CallStatus.incoming || _pendingAcceptOnOffer) {
           rejectIncomingCall();
         }
       });
@@ -340,7 +350,24 @@ class CallSessionManager extends ChangeNotifier {
   }
 
   /// Callback для отправки WebRTC сигналинга (offer, answer, candidate, hangup, rejected, busy)
-  void Function(String targetUserId, String chatId, Map<String, dynamic> payload)? onSendSignal;
+  bool Function(String targetUserId, String chatId, Map<String, dynamic> payload)? onSendSignal;
+  VoidCallback? _cancelUnsentOffer;
+
+  void handleSignalingDisconnected() => _cancelUnsentOffer?.call();
+
+  bool _sendCurrentSignal(Map<String, dynamic> payload) {
+    return onSendSignal?.call(_targetUserId, _chatId, {
+      ...payload,
+      if (_signalingCallId.isNotEmpty) 'call_id': _signalingCallId,
+    }) == true;
+  }
+
+  bool matchesCurrentSignal(String chatId, String peerId, String? callId) {
+    if (_currentCallId.isEmpty || _chatId != chatId || peerId.isEmpty) return false;
+    if (_targetUserId.isNotEmpty && _targetUserId != peerId) return false;
+    // Older servers omit the ID on control signals.
+    return callId == null || callId.isEmpty || callId == _signalingCallId;
+  }
 
   /// Динамическая конфигурация ICE-серверов с сервера 2FA
   List<Map<String, dynamic>> _configuredIceServers = [];
@@ -534,7 +561,8 @@ class CallSessionManager extends ChangeNotifier {
     required String chatId,
     required String chatTitle,
     required bool isVideo,
-    String targetUserId = '',
+    required String targetUserId,
+    VoidCallback? onSignalingUnavailable,
     List<Map<String, dynamic>> iceServers = const [],
   }) {
     if (_status != CallStatus.idle &&
@@ -543,9 +571,15 @@ class CallSessionManager extends ChangeNotifier {
       return;
     }
 
+    if (targetUserId.trim().isEmpty || chatId.trim().isEmpty) return;
+    if (onSendSignal == null) {
+      onSignalingUnavailable?.call();
+      return;
+    }
+
     _chatId = chatId;
     _chatTitle = chatTitle;
-    _targetUserId = targetUserId.isNotEmpty ? targetUserId : chatTitle;
+    _targetUserId = targetUserId;
     _callerName = chatTitle;
     _isVideo = isVideo;
     _isMuted = false;
@@ -561,6 +595,12 @@ class CallSessionManager extends ChangeNotifier {
 
     final callId = _generateCallId();
     _currentCallId = callId;
+    _signalingCallId = callId;
+    _cancelUnsentOffer = () {
+      if (_currentCallId != callId) return;
+      endCall(notifyPeer: false);
+      onSignalingUnavailable?.call();
+    };
     unawaited(CallKitService.instance.startOutgoingCall(
       uuid: callId,
       recipientName: _callerName,
@@ -774,13 +814,17 @@ class CallSessionManager extends ChangeNotifier {
       if (!isStillActive()) return;
       _localSdp = optimizedSdp;
 
-      onSendSignal?.call(_targetUserId, _chatId, {
+      final sent = _sendCurrentSignal({
         'type': 'offer',
-        'call_id': callId,
         'sdp': optimizedSdp,
         'is_video': _isVideo,
         'caller_name': _callerName,
       });
+      if (sent) {
+        _cancelUnsentOffer = null;
+      } else {
+        handleSignalingDisconnected();
+      }
     } catch (e) {
       DebugLogService.instance.record('webrtc.start.failed', error: e);
       if (isStillActive()) {
@@ -800,10 +844,11 @@ class CallSessionManager extends ChangeNotifier {
       final optimizedSdp = optimizeOpusSdp(offer.sdp ?? '');
       final optimizedOffer = RTCSessionDescription(optimizedSdp, offer.type);
       await pc.setLocalDescription(optimizedOffer);
+      if (_peerConnection != pc || _status != CallStatus.connected) return;
       _localSdp = optimizedSdp;
 
       if (_targetUserId.isNotEmpty) {
-        onSendSignal?.call(_targetUserId, _chatId, {
+        _sendCurrentSignal({
           'type': 'offer',
           'sdp': optimizedSdp,
           'ice_restart': true,
@@ -837,10 +882,11 @@ class CallSessionManager extends ChangeNotifier {
       final optimizedSdp = optimizeOpusSdp(answer.sdp ?? '');
       final optimizedAnswer = RTCSessionDescription(optimizedSdp, answer.type);
       await pc.setLocalDescription(optimizedAnswer);
+      if (_peerConnection != pc || _status != CallStatus.connected) return;
       _localSdp = optimizedSdp;
 
       if (_targetUserId.isNotEmpty) {
-        onSendSignal?.call(_targetUserId, _chatId, {
+        _sendCurrentSignal({
           'type': 'answer',
           'sdp': optimizedSdp,
           'ice_restart': true,
@@ -873,27 +919,58 @@ class CallSessionManager extends ChangeNotifier {
     } catch (_) {}
   }
 
+  // Старые серверы не присылают дедлайн доставки.
+  Duration _ringWindow(int? expiresAt) {
+    const fallback = Duration(seconds: 55);
+    if (expiresAt == null || expiresAt <= 0) return fallback;
+    final remaining = Duration(milliseconds: expiresAt * 1000 - DateTime.now().millisecondsSinceEpoch);
+    if (remaining.isNegative) return Duration.zero;
+    return remaining < fallback ? remaining : fallback;
+  }
+
   /// Обработка входящего вызова (offer)
   void handleIncomingOffer({
     required String fromUser,
     required String chatId,
     required Map<String, dynamic> offerPayload,
   }) {
-    if (_status != CallStatus.idle && _status != CallStatus.incoming && _status != CallStatus.calling) {
-      if (_status == CallStatus.connected && (_targetUserId == fromUser || offerPayload['ice_restart'] == true)) {
-        // Это renegotiation / ICE restart в рамках активного звонка
+    if (fromUser.isEmpty || chatId.isEmpty) return;
+    final incomingCallId = offerPayload['call_id'] as String?;
+    final sameCall = matchesCurrentSignal(chatId, fromUser, incomingCallId);
+    if (offerPayload['ice_restart'] == true) {
+      if (_status == CallStatus.connected && sameCall) {
         unawaited(_handleOfferRenegotiation(offerPayload));
-        return;
       }
-      onSendSignal?.call(fromUser, chatId, {'type': 'busy', 'device_busy': true});
+      return;
+    }
+    if (_status == CallStatus.connected && sameCall) return;
+    final ringWindow = _ringWindow((offerPayload['expires_at'] as num?)?.toInt());
+    if (ringWindow == Duration.zero) {
+      if ((_status == CallStatus.incoming || _pendingAcceptOnOffer) && sameCall) {
+        endCall(notifyPeer: false);
+      }
       return;
     }
 
-    if (_status == CallStatus.calling) {
-      if (_targetUserId != fromUser) {
-        onSendSignal?.call(fromUser, chatId, {'type': 'busy', 'device_busy': true});
-        return;
-      }
+    final otherPeer = _chatId != chatId || (_targetUserId.isNotEmpty && _targetUserId != fromUser);
+    final otherId = _signalingCallId.isNotEmpty && incomingCallId != null &&
+        incomingCallId.isNotEmpty && incomingCallId != _signalingCallId;
+    final busy = switch (_status) {
+      CallStatus.idle => false,
+      CallStatus.incoming => otherPeer || otherId,
+      CallStatus.calling => otherPeer || (_pendingAcceptOnOffer && otherId),
+      _ => true,
+    };
+    if (busy) {
+      onSendSignal?.call(fromUser, chatId, {
+        'type': 'busy',
+        'device_busy': true,
+        if (incomingCallId != null && incomingCallId.isNotEmpty) 'call_id': incomingCallId,
+      });
+      return;
+    }
+
+    if (_status == CallStatus.calling && !_pendingAcceptOnOffer) {
       // Разрешение WebRTC Glare: старший по userId (impolite) ждёт answer на свой offer;
       // младший (polite) сворачивает свой исходящий пир и принимает входящий вызов.
       final myId = ChatService.instance.currentUserId;
@@ -902,6 +979,7 @@ class CallSessionManager extends ChangeNotifier {
         return;
       }
       DebugLogService.instance.record('webrtc.glare.polite_yield', fields: {'peer': fromUser});
+      _cancelUnsentOffer = null;
       _ringTimeout?.cancel();
       _ringTimeout = null;
       _reconnectTimer?.cancel();
@@ -927,14 +1005,13 @@ class CallSessionManager extends ChangeNotifier {
         unawaited(CallKitService.instance.endCall(uuid: _currentCallId));
         _callKitReported = false;
       }
+      _currentCallId = '';
+      _signalingCallId = '';
       _pendingAcceptOnOffer = true;
       _status = CallStatus.incoming;
     }
 
     final wasAlreadyIncoming = _status == CallStatus.incoming;
-
-    // Сообщаем звонящему, что вызов доставлен и играет рингтон
-    onSendSignal?.call(fromUser, chatId, {'type': 'ringing'});
 
     _chatId = chatId;
     _targetUserId = fromUser;
@@ -952,16 +1029,18 @@ class CallSessionManager extends ChangeNotifier {
     _remoteDescriptionSet = false;
     _remoteIceCandidateQueue.clear();
 
-    final incomingCallId = offerPayload['call_id'] as String?;
     var callIdChanged = false;
     if (incomingCallId != null && incomingCallId.isNotEmpty) {
       callIdChanged = _currentCallId != incomingCallId;
       _currentCallId = incomingCallId;
+      _signalingCallId = incomingCallId;
     } else if (_currentCallId.isEmpty) {
       _currentCallId = _generateCallId();
       _callKitReported = false;
       _isAcceptingCall = false;
     }
+
+    _sendCurrentSignal({'type': 'ringing'});
 
     // Если пользователь уже ответил с нативного экрана CallKit до получения offer
     if (_pendingAcceptOnOffer) {
@@ -983,7 +1062,7 @@ class CallSessionManager extends ChangeNotifier {
     }
 
     _ringTimeout?.cancel();
-    _ringTimeout = Timer(const Duration(seconds: 55), () {
+    _ringTimeout = Timer(ringWindow, () {
       if (_status == CallStatus.incoming) {
         rejectIncomingCall();
       }
@@ -1208,7 +1287,7 @@ class CallSessionManager extends ChangeNotifier {
       if (!isStillActive()) return;
       _localSdp = optimizedSdp;
 
-      onSendSignal?.call(_targetUserId, _chatId, {
+      _sendCurrentSignal({
         'type': 'answer',
         'sdp': optimizedSdp,
       });
@@ -1236,14 +1315,21 @@ class CallSessionManager extends ChangeNotifier {
     _ringTimeout?.cancel();
     _ringTimeout = null;
     if (_targetUserId.isNotEmpty) {
-      onSendSignal?.call(_targetUserId, _chatId, {'type': 'rejected'});
+      _sendCurrentSignal({'type': 'rejected'});
     }
     endCall(notifyPeer: false);
   }
 
   /// Подтверждение доставки вызова (абонент найден, на устройстве идут гудки)
-  void handleRinging() {
-    if (_status == CallStatus.calling) {
+  void handleRinging({int? expiresAt}) {
+    if (_status == CallStatus.calling || _status == CallStatus.ringing) {
+      if (expiresAt != null) {
+        final callId = _currentCallId;
+        _ringTimeout?.cancel();
+        _ringTimeout = Timer(_ringWindow(expiresAt), () {
+          if (_currentCallId == callId && _status == CallStatus.ringing) endCall(notifyPeer: false);
+        });
+      }
       _status = CallStatus.ringing;
       notifyListeners();
     }
@@ -1267,6 +1353,7 @@ class CallSessionManager extends ChangeNotifier {
 
   /// Абонент занят
   void handleBusy() {
+    final callId = _currentCallId;
     _stopRingingAlert();
     _ringTimeout?.cancel();
     _ringTimeout = null;
@@ -1278,12 +1365,13 @@ class CallSessionManager extends ChangeNotifier {
     _status = CallStatus.ended;
     notifyListeners();
     Timer(const Duration(milliseconds: 2500), () {
-      endCall(notifyPeer: false);
+      if (_currentCallId == callId && _status == CallStatus.ended) endCall(notifyPeer: false);
     });
   }
 
   /// Отмена входящего вызова (отменено звонящим, таймаут, либо отвечено на другом устройстве)
   void handleCancel({String reason = ''}) {
+    _cancelUnsentOffer = null;
     if (_currentCallId.isNotEmpty) {
       unawaited(CallKitService.instance.endCall(uuid: _currentCallId));
       _currentCallId = '';
@@ -1349,6 +1437,7 @@ class CallSessionManager extends ChangeNotifier {
     _status = CallStatus.idle;
     _displayMode = CallDisplayMode.hidden;
     _targetUserId = '';
+    _signalingCallId = '';
     _chatId = '';
     _chatTitle = '';
     _callerName = '';
@@ -1662,6 +1751,8 @@ class CallSessionManager extends ChangeNotifier {
   }
 
   void endCall({bool notifyPeer = true}) {
+    final offerWasPending = _cancelUnsentOffer != null;
+    _cancelUnsentOffer = null;
     unawaited(_stopRecordingPeer());
     _isRecorded = false;
     _recorderSessionId = null;
@@ -1695,8 +1786,8 @@ class CallSessionManager extends ChangeNotifier {
     }
     unawaited(_audioRoute.reset());
 
-    if (notifyPeer && _targetUserId.isNotEmpty) {
-      onSendSignal?.call(_targetUserId, _chatId, {'type': 'hangup'});
+    if (notifyPeer && !offerWasPending && _targetUserId.isNotEmpty) {
+      _sendCurrentSignal({'type': 'hangup'});
     }
 
     _disposeStreamSafe(_localStream);
@@ -1730,6 +1821,7 @@ class CallSessionManager extends ChangeNotifier {
     _chatId = '';
     _chatTitle = '';
     _targetUserId = '';
+    _signalingCallId = '';
     _callerName = '';
     _durationSeconds = 0;
     _isScreenSharing = false;

@@ -473,6 +473,11 @@ final class LigamentCallKitManager: NSObject, CXProviderDelegate {
       result(true)
 
     case "endCall":
+      if let requested = args["uuid"] as? String, let uuid = UUID(uuidString: requested),
+         uuid != currentCallUUID && uuid != providerCallUUID && !trackedCallUUIDs.contains(uuid) {
+        result(true)
+        return
+      }
       var uuidsToEnd = self.trackedCallUUIDs
       if let activeUUID = self.providerCallUUID {
         uuidsToEnd.insert(activeUUID)
@@ -550,8 +555,9 @@ final class LigamentCallKitManager: NSObject, CXProviderDelegate {
   }
 
   func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
-    if currentCallUUID == nil {
-      currentCallUUID = action.callUUID
+    guard action.callUUID == currentCallUUID || action.callUUID == providerCallUUID else {
+      action.fail()
+      return
     }
     providerCallUUID = action.callUUID
     trackedCallUUIDs.insert(action.callUUID)
@@ -559,12 +565,14 @@ final class LigamentCallKitManager: NSObject, CXProviderDelegate {
     activateWebRTCAudio(hasVideo: currentCallHasVideo)
     action.fulfill()
     callKitChannel?.invokeMethod("onCallAccepted", arguments: [
-      "uuid": action.callUUID.uuidString
+      "uuid": (currentCallUUID ?? action.callUUID).uuidString
     ])
   }
 
   func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
-    if currentCallUUID == action.callUUID || providerCallUUID == action.callUUID {
+    let isCurrent = currentCallUUID == action.callUUID || providerCallUUID == action.callUUID
+    let reportedUUID = isCurrent ? (currentCallUUID ?? action.callUUID) : action.callUUID
+    if isCurrent {
       currentCallUUID = nil
       providerCallUUID = nil
       trackedCallUUIDs.removeAll()
@@ -574,7 +582,7 @@ final class LigamentCallKitManager: NSObject, CXProviderDelegate {
     }
     action.fulfill()
     callKitChannel?.invokeMethod("onCallEnded", arguments: [
-      "uuid": action.callUUID.uuidString
+      "uuid": reportedUUID.uuidString
     ])
     if UIApplication.shared.applicationState != .active && keepAliveEnabled {
       startSilentKeepAlive()

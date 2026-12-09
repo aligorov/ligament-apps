@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -16,6 +17,9 @@ import '../services/call_session_manager.dart';
 import '../widgets/waveform_bubble.dart';
 import '../widgets/neural_mesh_background.dart';
 import '../widgets/window_caption_controls.dart';
+
+typedef _ChatDraft = ({String text, ChatMessage? reply, ChatMessage? edit});
+typedef _ChatSendAttempt = ({String text, int? replyId, String id});
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key});
@@ -37,7 +41,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _isUploading = false;
   String _searchQuery = '';
   String _selectedCategory = 'all';
-  final Map<String, String> _drafts = {};
+  final Map<String, _ChatDraft> _drafts = {};
+  final Map<String, _ChatSendAttempt> _sendAttempts = {};
+  final Set<String> _sendingDrafts = {};
   ChatMessage? _replyingTo;
   ChatMessage? _editingMessage;
   final Set<String> _downloadingPreviews = {};
@@ -138,24 +144,40 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _selectChat(ChatItem chat) {
-    if (_selectedChat != null) {
-      final prevKey = '${_selectedChat!.id}:${_selectedTopic?.id ?? 0}';
-      if (_textController.text.isNotEmpty) {
-        _drafts[prevKey] = _textController.text;
-      } else {
-        _drafts.remove(prevKey);
-      }
-    }
+  String? get _draftKey {
+    final chatId = _selectedChat?.id;
+    return chatId == null ? null : '$chatId:${_selectedTopic?.id ?? 0}';
+  }
 
-    final newKey = '${chat.id}:0';
-    _textController.text = _drafts[newKey] ?? '';
+  _ChatDraft get _currentDraft =>
+      (text: _textController.text, reply: _replyingTo, edit: _editingMessage);
+
+  void _saveDraft() {
+    final key = _draftKey;
+    if (key == null) return;
+    final draft = _currentDraft;
+    if (draft.text.isEmpty && draft.reply == null && draft.edit == null) {
+      _drafts.remove(key);
+      return;
+    }
+    _drafts[key] = draft;
+  }
+
+  void _setComposer(ChatItem? chat, TopicItem? topic) {
+    _saveDraft();
+    final next = chat == null ? null : _drafts['${chat.id}:${topic?.id ?? 0}'];
+    _textController.text = next?.text ?? '';
 
     setState(() {
       _selectedChat = chat;
-      _selectedTopic = null;
-      _replyingTo = null;
+      _selectedTopic = topic;
+      _replyingTo = next?.reply;
+      _editingMessage = next?.edit;
     });
+  }
+
+  void _selectChat(ChatItem chat) {
+    _setComposer(chat, null);
 
     final auth = context.read<AuthState>();
     if (auth.api == null) return;
@@ -165,7 +187,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
     if (chat.isForum) {
       _chatService.loadTopics(auth.api!, chat.id).then((topics) {
-        if (topics.isNotEmpty && mounted) {
+        if (topics.isNotEmpty && mounted && _selectedChat?.id == chat.id &&
+            _selectedTopic == null) {
           _selectTopic(topics.first);
         }
       });
@@ -175,21 +198,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _selectTopic(TopicItem topic) {
-    if (_selectedChat != null) {
-      final prevKey = '${_selectedChat!.id}:${_selectedTopic?.id ?? 0}';
-      if (_textController.text.isNotEmpty) {
-        _drafts[prevKey] = _textController.text;
-      } else {
-        _drafts.remove(prevKey);
-      }
-      final newKey = '${_selectedChat!.id}:${topic.id}';
-      _textController.text = _drafts[newKey] ?? '';
-    }
-
-    setState(() {
-      _selectedTopic = topic;
-      _replyingTo = null;
-    });
+    if (_selectedChat == null) return;
+    _setComposer(_selectedChat, topic);
     final auth = context.read<AuthState>();
     if (auth.api != null && _selectedChat != null) {
       _chatService.setActiveChat(_selectedChat!.id, topic.id);
@@ -198,62 +208,57 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _handleSend() async {
-    final text = _textController.text.trim();
-    if (text.isEmpty || _selectedChat == null) return;
+    final api = context.read<AuthState>().api;
+    final chat = _selectedChat;
+    final topicId = _selectedTopic?.id ?? 0;
+    final draft = _currentDraft;
+    final text = draft.text.trim();
+    if (api == null || chat == null || text.isEmpty) return;
 
-    final auth = context.read<AuthState>();
-    if (auth.api == null) return;
-
-    if (_editingMessage != null) {
-      final msgToEdit = _editingMessage!;
-      _textController.clear();
-      setState(() {
-        _editingMessage = null;
-      });
-      try {
-        await _chatService.editMessage(
-          auth.api!,
-          _selectedChat!.id,
-          msgToEdit.id,
-          topicId: _selectedTopic?.id ?? 0,
-          body: text,
-        );
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Не удалось изменить сообщение')),
-          );
-        }
-      }
-      return;
-    }
-
-    final replyId = _replyingTo?.id;
-    _textController.clear();
-    final draftKey = '${_selectedChat!.id}:${_selectedTopic?.id ?? 0}';
-    _drafts.remove(draftKey);
-
-    setState(() {
-      _showEmojiBar = false;
-      _replyingTo = null;
-    });
+    final key = '${chat.id}:$topicId';
+    if (!_sendingDrafts.add(key)) return;
+    setState(() => _showEmojiBar = false);
 
     try {
-      await _chatService.sendMessage(
-        auth.api!,
-        _selectedChat!.id,
-        topicId: _selectedTopic?.id ?? 0,
-        body: text,
-        kind: 'text',
-        replyToId: replyId,
-      );
-      _scrollToBottom();
+      final edit = draft.edit;
+      if (edit != null) {
+        await _chatService.editMessage(
+          api, chat.id, edit.id, topicId: topicId, body: text,
+        );
+      } else {
+        final replyId = draft.reply?.id;
+        final previous = _sendAttempts[key];
+        final id = previous != null && previous.text == text && previous.replyId == replyId
+            ? previous.id
+            : 'cmsg_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(1 << 32)}';
+        _sendAttempts[key] = (text: text, replyId: replyId, id: id);
+        await _chatService.sendMessage(
+          api, chat.id, topicId: topicId, body: text, replyToId: replyId, clientMsgId: id,
+        );
+        _sendAttempts.remove(key);
+      }
+      if (!mounted) return;
+      if (_drafts[key] == draft) _drafts.remove(key);
+      if (_draftKey != key) return;
+      if (_currentDraft == draft) {
+        _textController.clear();
+        setState(() {
+          _replyingTo = null;
+          _editingMessage = null;
+        });
+      }
+      if (edit == null) _scrollToBottom();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Ошибка отправки сообщения')),
+          SnackBar(content: Text(draft.edit == null
+              ? 'Ошибка отправки сообщения'
+              : 'Не удалось изменить сообщение')),
         );
       }
+    } finally {
+      _sendingDrafts.remove(key);
+      if (mounted) setState(() {});
     }
   }
 
@@ -336,7 +341,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             if (remaining.isNotEmpty) {
               _selectTopic(remaining.first);
             } else {
-              setState(() => _selectedTopic = null);
+              _setComposer(_selectedChat, null);
             }
           }
         },
@@ -556,10 +561,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         _chatService.setActiveChat(null);
-        setState(() {
-          _selectedChat = null;
-          _selectedTopic = null;
-        });
+        _setComposer(null, null);
       },
       child: Scaffold(
         backgroundColor: Colors.transparent,
@@ -570,10 +572,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             icon: const Icon(Icons.arrow_back),
             onPressed: () {
               _chatService.setActiveChat(null);
-              setState(() {
-                _selectedChat = null;
-                _selectedTopic = null;
-              });
+              _setComposer(null, null);
             },
           ),
           titleSpacing: 0,
@@ -639,43 +638,46 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ],
           ),
           actions: [
-            IconButton(
-              icon: const Icon(Icons.phone_outlined),
-              tooltip: 'Аудиозвонок',
-              onPressed: () => _startCall(isVideo: false),
-            ),
-            IconButton(
-              icon: const Icon(Icons.videocam_outlined),
-              tooltip: 'Видеозвонок',
-              onPressed: () => _startCall(isVideo: true),
-            ),
-            IconButton(
-              icon: const Icon(Icons.settings_outlined),
-              tooltip: 'Настройки камеры/микрофона',
-              onPressed: _showMediaSettingsDialog,
-            ),
-            IconButton(
-              icon: const Icon(Icons.tune_outlined),
-              tooltip: 'Настройки чата',
-              onPressed: _showChatSettingsDialog,
-            ),
-            if (_selectedChat?.kind != 'direct')
+            if (_selectedCallChat != null) ...[
               IconButton(
-                icon: const Icon(Icons.people_outline_rounded),
-                tooltip: 'Участники и права',
-                onPressed: () => _showMembersDialog(context),
+                icon: const Icon(Icons.phone_outlined),
+                tooltip: 'Аудиозвонок',
+                onPressed: () => _startCall(isVideo: false),
               ),
-            IconButton(
-              icon: const Icon(Icons.delete_outline),
-              tooltip: 'Удалить диалог',
-              onPressed: _confirmDeleteChat,
-            ),
-            if (_selectedChat?.isForum == true)
               IconButton(
-                icon: const Icon(Icons.forum_outlined),
-                tooltip: 'Темы форума',
-                onPressed: () => _showTopicsBottomSheet(theme),
+                icon: const Icon(Icons.videocam_outlined),
+                tooltip: 'Видеозвонок',
+                onPressed: () => _startCall(isVideo: true),
               ),
+            ],
+            PopupMenuButton<VoidCallback>(
+              tooltip: 'Действия с чатом',
+              onSelected: (action) => action(),
+              itemBuilder: (context) => [
+                PopupMenuItem(
+                  value: _showMediaSettingsDialog,
+                  child: const Text('Настройки камеры/микрофона'),
+                ),
+                PopupMenuItem(
+                  value: _showChatSettingsDialog,
+                  child: const Text('Настройки чата'),
+                ),
+                if (_selectedChat?.kind != 'direct')
+                  PopupMenuItem(
+                    value: () => _showMembersDialog(this.context),
+                    child: const Text('Участники и права'),
+                  ),
+                if (_selectedChat?.isForum == true)
+                  PopupMenuItem(
+                    value: () => _showTopicsBottomSheet(theme),
+                    child: const Text('Темы форума'),
+                  ),
+                PopupMenuItem(
+                  value: _confirmDeleteChat,
+                  child: const Text('Удалить диалог'),
+                ),
+              ],
+            ),
             if (WindowCaptionControls.isSupported)
               const WindowCaptionControls(),
           ],
@@ -1416,7 +1418,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                    if (_selectedChat?.kind == 'direct') ...[
+                    if (_selectedCallChat != null) ...[
                       const SizedBox(width: 8),
                       TextButton(
                         onPressed: () => _startCall(
@@ -2026,7 +2028,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 IconButton.filled(
                   icon: const Icon(Icons.send),
                   tooltip: 'Отправить (Enter)',
-                  onPressed: _handleSend,
+                  onPressed: _sendingDrafts.contains(_draftKey) ? null : _handleSend,
                 ),
               ],
             ),
@@ -2122,16 +2124,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ],
             ),
           ),
-          IconButton(
-            icon: const Icon(Icons.phone_outlined),
-            tooltip: 'Аудиозвонок',
-            onPressed: () => _startCall(isVideo: false),
-          ),
-          IconButton(
-            icon: const Icon(Icons.videocam_outlined),
-            tooltip: 'Видеозвонок',
-            onPressed: () => _startCall(isVideo: true),
-          ),
+          if (_selectedCallChat != null) ...[
+            IconButton(
+              icon: const Icon(Icons.phone_outlined),
+              tooltip: 'Аудиозвонок',
+              onPressed: () => _startCall(isVideo: false),
+            ),
+            IconButton(
+              icon: const Icon(Icons.videocam_outlined),
+              tooltip: 'Видеозвонок',
+              onPressed: () => _startCall(isVideo: true),
+            ),
+          ],
           IconButton(
             icon: const Icon(Icons.settings_voice_outlined),
             tooltip: 'Настройки звонков',
@@ -2724,7 +2728,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 children: [
                   Icon(Icons.settings_voice_outlined),
                   SizedBox(width: 8),
-                  Text('Настройки звонков'),
+                  Flexible(child: Text('Настройки звонков')),
                 ],
               ),
               content: SizedBox(
@@ -2812,20 +2816,30 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _startCall({required bool isVideo}) {
-    if (_selectedChat == null) return;
-    final chatTitle = _resolveChatTitle(_selectedChat!);
-    final auth = context.read<AuthState>();
-    final targetUser = _selectedChat!.peerUserId.isNotEmpty
-        ? _selectedChat!.peerUserId
-        : _selectedChat!.title;
+  ChatItem? get _selectedCallChat {
+    final id = _selectedChat?.id;
+    if (id == null || id.isEmpty) return null;
+    // The refreshed chat list also resolves newly created direct chats.
+    final chat = _chatService.chats.where((item) => item.id == id).firstOrNull;
+    if (chat == null || chat.kind != 'direct' || chat.peerUserId.trim().isEmpty) return null;
+    return chat;
+  }
 
+  void _startCall({required bool isVideo}) {
+    final chat = _selectedCallChat;
+    if (chat == null) return;
     CallSessionManager.instance.startCall(
-      chatId: _selectedChat!.id,
-      chatTitle: chatTitle,
-      targetUserId: targetUser,
+      chatId: chat.id,
+      chatTitle: _resolveChatTitle(chat),
+      targetUserId: chat.peerUserId,
       isVideo: isVideo,
-      iceServers: auth.iceServers,
+      iceServers: context.read<AuthState>().iceServers,
+      onSignalingUnavailable: () {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Нет соединения с чатом. Попробуйте позвонить ещё раз.')),
+        );
+      },
     );
   }
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -718,6 +719,12 @@ class ChatService extends ChangeNotifier {
   }
 
   WebSocketChannel? _wsChannel;
+  late final String _wsClientId = _newWsClientId();
+
+  String _newWsClientId() {
+    final random = Random.secure();
+    return List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  }
   bool _isWsConnected = false;
   bool _isWsConnecting = false;
   Timer? _reconnectTimer;
@@ -728,9 +735,6 @@ class ChatService extends ChangeNotifier {
   bool get isWsConnected => _isWsConnected;
 
   void _bindCallCallbacks() {
-    CallSessionManager.instance.onSendSignal = (targetUserId, chatId, payload) {
-      sendWebRTCSignal(targetUserId, chatId, payload);
-    };
     CallSessionManager.instance.onToggleRecording = (callId, {required record, bool isVideo = false}) {
       final client = _lastClient;
       if (client == null) return Future.value(<String, dynamic>{});
@@ -777,6 +781,12 @@ class ChatService extends ChangeNotifier {
     }
   }
 
+  void _markWsDisconnected() {
+    _isWsConnected = false;
+    CallSessionManager.instance.onSendSignal = null;
+    CallSessionManager.instance.handleSignalingDisconnected();
+  }
+
   void _connectWsInternal() {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
@@ -789,7 +799,7 @@ class ChatService extends ChangeNotifier {
         .replaceFirst('https://', 'wss://');
     final token = client.token ?? '';
     final lastIdParam = _lastReceivedMessageId > 0 ? '&last_message_id=$_lastReceivedMessageId' : '';
-    final urlStr = '$wsBase/apps/chat/api/v1/ws?token=${Uri.encodeComponent(token)}$lastIdParam';
+    final urlStr = '$wsBase/apps/chat/api/v1/ws?token=${Uri.encodeComponent(token)}&ws_client=$_wsClientId$lastIdParam';
 
     try {
       final uri = Uri.parse(urlStr);
@@ -798,6 +808,7 @@ class ChatService extends ChangeNotifier {
       };
 
       _isWsConnecting = true;
+      if (_isWsConnected) _markWsDisconnected();
       final prev = _wsChannel;
       _wsChannel = null;
       unawaited(prev?.sink.close());
@@ -812,6 +823,7 @@ class ChatService extends ChangeNotifier {
         if (!identical(_wsChannel, ch)) return;
         _isWsConnecting = false;
         _isWsConnected = true;
+        CallSessionManager.instance.onSendSignal = sendWebRTCSignal;
         _reconnectBackoff.reset();
         _flushPendingOutgoingWs();
         if (_activeChatId != null && _isForeground) {
@@ -824,7 +836,7 @@ class ChatService extends ChangeNotifier {
       }).catchError((e) {
         if (!identical(_wsChannel, ch)) return;
         _isWsConnecting = false;
-        _isWsConnected = false;
+        _markWsDisconnected();
         notifyListeners();
         _scheduleReconnect();
       }));
@@ -847,14 +859,14 @@ class ChatService extends ChangeNotifier {
         onError: (e) {
           if (!identical(_wsChannel, ch)) return;
           _isWsConnecting = false;
-          _isWsConnected = false;
+          _markWsDisconnected();
           notifyListeners();
           _scheduleReconnect();
         },
         onDone: () {
           if (!identical(_wsChannel, ch)) return;
           _isWsConnecting = false;
-          _isWsConnected = false;
+          _markWsDisconnected();
           notifyListeners();
           _scheduleReconnect();
         },
@@ -862,7 +874,7 @@ class ChatService extends ChangeNotifier {
       );
     } catch (e) {
       _isWsConnecting = false;
-      _isWsConnected = false;
+      _markWsDisconnected();
       _scheduleReconnect();
     }
   }
@@ -883,7 +895,7 @@ class ChatService extends ChangeNotifier {
     unawaited(ch?.sink.close());
     _lastClient = null;
     _isWsConnecting = false;
-    _isWsConnected = false;
+    _markWsDisconnected();
     _activeChatId = null;
     _activeTopicId = 0;
     _currentUsername = null;
@@ -913,31 +925,34 @@ class ChatService extends ChangeNotifier {
     }
   }
 
-  void sendWs(Map<String, dynamic> data) {
+  bool sendWs(Map<String, dynamic> data, {bool queueIfOffline = true}) {
     final encoded = jsonEncode(data);
     if (_wsChannel != null && _isWsConnected) {
       try {
         _wsChannel!.sink.add(encoded);
-        return;
+        return true;
       } catch (e) {
         DebugLogService.instance.record('chat.ws.send.failed', error: e);
-        _isWsConnected = false;
+        _markWsDisconnected();
       }
     }
-    if (_pendingOutgoingWs.length >= 64) {
-      _pendingOutgoingWs.removeAt(0);
+    if (queueIfOffline) {
+      if (_pendingOutgoingWs.length >= 64) {
+        _pendingOutgoingWs.removeAt(0);
+      }
+      _pendingOutgoingWs.add(encoded);
     }
-    _pendingOutgoingWs.add(encoded);
     ensureConnected();
+    return false;
   }
 
-  void sendWebRTCSignal(String targetUserId, String chatId, Map<String, dynamic> payload) {
-    sendWs({
+  bool sendWebRTCSignal(String targetUserId, String chatId, Map<String, dynamic> payload) {
+    return sendWs({
       'type': 'webrtc.signal',
       'chat_id': chatId,
       'target_id': targetUserId,
       'payload': payload,
-    });
+    }, queueIfOffline: false);
   }
 
   void onWebSocketEvent(Map<String, dynamic> event) {
@@ -1101,6 +1116,10 @@ class ChatService extends ChangeNotifier {
       final chatId = event['chat_id'] as String? ?? '';
       final payload = event['payload'] as Map<String, dynamic>? ?? {};
       final signalType = payload['type'] as String?;
+      if (signalType != 'offer' &&
+          !CallSessionManager.instance.matchesCurrentSignal(chatId, targetId, payload['call_id'] as String?)) {
+        return;
+      }
 
       if (signalType == 'offer') {
         CallSessionManager.instance.handleIncomingOffer(
@@ -1109,7 +1128,7 @@ class ChatService extends ChangeNotifier {
           offerPayload: payload,
         );
       } else if (signalType == 'ringing') {
-        CallSessionManager.instance.handleRinging();
+        CallSessionManager.instance.handleRinging(expiresAt: (payload['expires_at'] as num?)?.toInt());
       } else if (signalType == 'offline') {
         CallSessionManager.instance.handleOffline();
       } else if (signalType == 'busy') {

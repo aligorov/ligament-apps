@@ -434,6 +434,83 @@ void main() {
       expect(videoMissed.metadata['is_video'], isTrue);
     });
 
+    for (final width in [430.0, 1280.0]) {
+      testWidgets('call buttons require a direct peer and follow list updates at width $width', (tester) async {
+        tester.view.physicalSize = Size(width, 850);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final service = ChatService.instance;
+        final manager = CallSessionManager.instance;
+        ChatItem room(String kind, String peer) => ChatItem.fromJson({
+          'id': 'tested-room', 'kind': kind, 'title': 'Alex', 'peer_user_id': peer,
+        });
+        service.setChatsForTest([room('direct', '')]);
+        service.setMessagesForTest('tested-room', 0, [
+          ChatMessage.fromJson({
+            'id': 25, 'chat_id': 'tested-room', 'kind': 'link_call',
+            'body': 'Пропущен', 'metadata': {'is_video': true},
+          }),
+        ]);
+        await tester.pumpWidget(ChangeNotifierProvider<AuthState>.value(
+          value: AuthState(),
+          child: const MaterialApp(home: ChatScreen()),
+        ));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Alex').first);
+        await tester.pumpAndSettle();
+
+        for (final chat in [
+          room('direct', ''), room('direct', '  '), room('group', 'member'),
+          room('forum', 'member'), room('channel', 'member'), room('saved', 'self'),
+        ]) {
+          service.setChatsForTest([chat]);
+          await tester.pump();
+          expect(find.byTooltip('Аудиозвонок'), findsNothing);
+          expect(find.byTooltip('Видеозвонок'), findsNothing);
+          expect(find.text('Перезвонить'), findsNothing);
+        }
+
+        final otherAlex = ChatItem.fromJson(const {
+          'id': 'other-room', 'kind': 'direct', 'title': 'Alex', 'peer_user_id': 'other-alex',
+        });
+        service.setChatsForTest([otherAlex, room('direct', 'selected-alex')]);
+        await tester.pump();
+        if (width < 600) {
+          const media = MethodChannel('FlutterWebRTC.Method');
+          final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+          messenger.setMockMethodCallHandler(media, (call) async =>
+              call.method == 'getSources' ? {'sources': <Object>[]} : null);
+          addTearDown(() => messenger.setMockMethodCallHandler(media, null));
+          await tester.tap(find.byTooltip('Действия с чатом'));
+          await tester.pumpAndSettle();
+          expect(find.text('Удалить диалог'), findsOneWidget);
+          await tester.tap(find.text('Настройки камеры/микрофона'));
+          await tester.pumpAndSettle();
+          expect(find.text('Настройки звонков'), findsOneWidget);
+          await tester.tap(find.text('Готово'));
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.byTooltip('Аудиозвонок'));
+        await tester.pump();
+        expect(find.textContaining('Нет соединения с чатом'), findsOneWidget);
+        expect(manager.status, CallStatus.idle);
+        manager.onSendSignal = (target, chat, signal) => true;
+        for (final (button, video) in [
+          (find.byTooltip('Аудиозвонок'), false),
+          (find.byTooltip('Видеозвонок'), true),
+          (find.text('Перезвонить'), true),
+        ]) {
+          await tester.tap(button);
+          expect(manager.targetUserId, 'selected-alex');
+          expect(manager.chatId, 'tested-room');
+          expect(manager.isVideo, video);
+          manager.endCall(notifyPeer: false);
+          await tester.pump();
+        }
+      });
+    }
+
     testWidgets('ChatScreen renders missed link_call bubble and starts callback on tap', (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
@@ -490,6 +567,7 @@ void main() {
       expect(find.byIcon(Icons.phone_missed_outlined), findsOneWidget);
       expect(find.text('Перезвонить'), findsOneWidget);
 
+      CallSessionManager.instance.onSendSignal = (target, chatId, signal) => true;
       await tester.tap(find.text('Перезвонить'));
       await tester.pump();
 
