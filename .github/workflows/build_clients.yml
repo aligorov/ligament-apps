@@ -381,6 +381,7 @@ jobs:
           [[ ${#packages[@]} -eq 1 ]]
           ditto -x -k "${packages[0]}" "$work/export"
           app="$work/export/Payload/Runner.app"
+          plutil -extract CFBundleVersion raw -expect string "$app/Info.plist" >/dev/null
           codesign --verify --deep --strict --verbose=2 "$app"
           security cms -D -i "$app/embedded.mobileprovision" > "$work/exported-profile.plist"
           codesign -d --entitlements :- "$app" > "$work/signed-entitlements.plist"

@@ -96,12 +96,25 @@ void main() {
       child: const MaterialApp(home: ChatScreen()),
     ));
     await tester.pumpAndSettle();
+    final composer = find.widgetWithText(TextField, 'Сообщение в Проект...');
+    await tester.enterText(composer, 'Черновик до редактирования');
     await tester.longPress(find.text('Вопрос по теме'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Редактировать'));
     await tester.pumpAndSettle();
 
-    final composer = find.widgetWithText(TextField, 'Сообщение в Проект...');
+    await tester.enterText(composer, 'Изменение, которое отменили');
+    await tester.tap(find.byTooltip('Отменить редактирование'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(composer).controller?.text,
+        'Черновик до редактирования');
+    expect(client.edits, isEmpty);
+
+    await tester.longPress(find.text('Вопрос по теме'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Редактировать'));
+    await tester.pumpAndSettle();
+
     final sendButton = find.byWidgetPredicate(
       (widget) => widget is IconButton && widget.tooltip == 'Отправить (Enter)',
     );
@@ -123,7 +136,8 @@ void main() {
       (chat: 'forum-1', message: 7, body: 'Исправленный вопрос'),
     ]);
     expect(find.text('Редактирование сообщения'), findsNothing);
-    expect(tester.widget<TextField>(composer).controller?.text, isEmpty);
+    expect(tester.widget<TextField>(composer).controller?.text,
+        'Черновик до редактирования');
     expect(find.text('Исправленный вопрос'), findsOneWidget);
   });
 }

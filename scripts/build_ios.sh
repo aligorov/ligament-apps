@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# build_ios.sh — сборка iOS Runner.app и упаковка в Ligament-2FA.ipa
-# Поддерживает локальную сборку на macOS с Xcode без обязательного Apple Team ID (--no-codesign)
+# Сборка неподписанного Runner.app для анализа в GitHub Actions.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -25,6 +24,8 @@ if [[ ! -d "${APP_SRC}" ]]; then
   exit 1
 fi
 
+plutil -extract CFBundleVersion raw -expect string "${APP_SRC}/Info.plist" >/dev/null
+
 echo "--> Упаковка Runner.app в IPA дистрибутив..."
 TMP_DIR="$(mktemp -d -t ligament_ipa_XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -40,9 +41,6 @@ echo " УСПЕШНО СОБРАН IOS IPA ДИСТРИБУТИВ:"
 echo " Файл:   ${OUTPUT_IPA}"
 echo " Размер: $(du -sh "${OUTPUT_IPA}" | cut -f1)"
 echo "========================================================"
-echo "Способы установки на iPhone / iPad:"
-echo " 1. Через Xcode: Window -> Devices and Simulators -> Installed Apps (+)"
-echo " 2. Через Apple Configurator 2"
-echo " 3. Через корпоративный MDM / AltStore / Sideloadly / TrollStore"
+echo "Неподписанный пакет для инспекции. Для iPhone и iPad используется подписанный IPA из GitHub Actions."
 
 chmod +x "${OUTPUT_IPA}" 2>/dev/null || true

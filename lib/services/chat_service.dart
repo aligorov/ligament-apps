@@ -242,7 +242,11 @@ class ChatService extends ChangeNotifier {
     });
   }
 
-  Future<List<TopicItem>> loadTopics(ApiClient client, String chatId) async {
+  Future<List<TopicItem>> loadTopics(
+    ApiClient client,
+    String chatId, {
+    bool throwOnError = false,
+  }) async {
     try {
       final list = await client.getChatTopics(chatId);
       final topics = list.map(TopicItem.fromJson).toList();
@@ -252,6 +256,7 @@ class ChatService extends ChangeNotifier {
       return topics;
     } catch (e) {
       DebugLogService.instance.record('chat.topics.failed', error: e, fields: {'chat_id': chatId});
+      if (throwOnError) rethrow;
       return [];
     }
   }
@@ -459,8 +464,9 @@ class ChatService extends ChangeNotifier {
     String targetChatId, {
     int targetTopicId = 0,
     required ChatMessage originalMessage,
+    String? clientMsgId,
   }) async {
-    final cMsgId = 'fwd_${DateTime.now().microsecondsSinceEpoch}';
+    final cMsgId = clientMsgId ?? 'fwd_${DateTime.now().microsecondsSinceEpoch}';
     try {
       final res = await client.sendChatMessage(
         targetChatId,

@@ -18,8 +18,29 @@ import '../widgets/waveform_bubble.dart';
 import '../widgets/neural_mesh_background.dart';
 import '../widgets/window_caption_controls.dart';
 
+enum _MessageAction { reply, copy, forward, edit, delete }
+
 typedef _ChatDraft = ({String text, ChatMessage? reply, ChatMessage? edit});
 typedef _ChatSendAttempt = ({String text, int? replyId, String id});
+
+List<String> _chatSearchTerms(String query) => query
+    .trim()
+    .toLowerCase()
+    .replaceAll('ё', 'е')
+    .split(RegExp(r'\s+'))
+    .map((term) => term.startsWith('@') ? term.substring(1) : term)
+    .where((term) => term.isNotEmpty)
+    .toList();
+
+bool _matchesChatSearch(List<String> terms, List<String> fields) {
+  final searchable = fields.join(' ').toLowerCase().replaceAll('ё', 'е');
+  return terms.every(searchable.contains);
+}
+
+String _chatContactName(ChatContact contact) =>
+    contact.displayName.trim().isEmpty
+        ? contact.username
+        : contact.displayName.trim();
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key});
@@ -29,7 +50,9 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
+  static const double _wideChatBreakpoint = 720;
   final TextEditingController _textController = TextEditingController();
+  final FocusNode _composerFocus = FocusNode();
   final TextEditingController _searchController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final ChatService _chatService = ChatService.instance;
@@ -39,9 +62,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _showScrollToBottom = false;
   bool _showEmojiBar = false;
   bool _isUploading = false;
+  bool _loadingChatContacts = false;
+  String? _openingContact;
   String _searchQuery = '';
   String _selectedCategory = 'all';
   final Map<String, _ChatDraft> _drafts = {};
+  final Map<String, _ChatDraft> _draftsBeforeEdit = {};
   final Map<String, _ChatSendAttempt> _sendAttempts = {};
   final Set<String> _sendingDrafts = {};
   ChatMessage? _replyingTo;
@@ -58,15 +84,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final auth = context.read<AuthState>();
       if (auth.api != null) {
         _chatService.setCurrentUser(auth.username);
         _chatService.setForegroundState(true);
         _chatService.connectWebSocket(auth.api!);
-        _chatService.loadContacts(auth.api!);
+        _loadChatContacts(auth.api!);
         _chatService.loadChats(auth.api!).then((_) {
           if (mounted && _selectedChat == null && _chatService.chats.isNotEmpty) {
-            final isWide = MediaQuery.of(context).size.width >= 720;
+            final isWide = MediaQuery.sizeOf(context).width >= _wideChatBreakpoint;
             if (isWide) {
               _selectChat(_chatService.chats.first);
             }
@@ -83,6 +110,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _textController.dispose();
+    _composerFocus.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -163,6 +191,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _drafts[key] = draft;
   }
 
+  void _restoreDraftAfterEdit(String key) {
+    final draft = _draftsBeforeEdit.remove(key);
+    if (draft == null || (draft.text.isEmpty && draft.reply == null)) {
+      _drafts.remove(key);
+    } else {
+      _drafts[key] = draft;
+    }
+    if (_draftKey != key) return;
+    final text = draft?.text ?? '';
+    _textController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    setState(() {
+      _replyingTo = draft?.reply;
+      _editingMessage = null;
+    });
+  }
+
   void _setComposer(ChatItem? chat, TopicItem? topic) {
     _saveDraft();
     final next = chat == null ? null : _drafts['${chat.id}:${topic?.id ?? 0}'];
@@ -238,6 +285,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _sendAttempts.remove(key);
       }
       if (!mounted) return;
+      if (edit != null) {
+        final sameDraft = _draftKey == key
+            ? _currentDraft == draft
+            : _drafts[key] == draft;
+        if (sameDraft) _restoreDraftAfterEdit(key);
+        return;
+      }
       if (_drafts[key] == draft) _drafts.remove(key);
       if (_draftKey != key) return;
       if (_currentDraft == draft) {
@@ -247,7 +301,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _editingMessage = null;
         });
       }
-      if (edit == null) _scrollToBottom();
+      _scrollToBottom();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -262,24 +316,86 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _showNewChatDialog(BuildContext context) {
-    final auth = context.read<AuthState>();
-    if (auth.api == null) return;
+  Future<void> _loadChatContacts(ApiClient api) async {
+    if (_loadingChatContacts) return;
+    setState(() => _loadingChatContacts = true);
+    try {
+      await _chatService.loadContacts(api);
+    } finally {
+      if (mounted) setState(() => _loadingChatContacts = false);
+    }
+  }
 
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => _NewChatSheet(
-        api: auth.api!,
-        onChatSelected: (chat) {
-          Navigator.of(ctx).pop();
-          _selectChat(chat);
-        },
-      ),
+  Future<ChatItem> _getContactChat(ApiClient api, ChatContact contact) async {
+    final username = contact.username.toLowerCase();
+    final contactId = contact.id.toLowerCase();
+    for (final chat in _chatService.chats) {
+      if (chat.kind != 'direct') continue;
+      final peer = chat.peerUserId.toLowerCase();
+      if (peer.isNotEmpty && (peer == username || peer == contactId)) {
+        return chat;
+      }
+    }
+    return _chatService.createDirectChat(
+      api,
+      contact.username,
+      targetName: _chatContactName(contact),
     );
+  }
+
+  Future<void> _openSearchContact(ChatContact contact) async {
+    final api = context.read<AuthState>().api;
+    if (api == null || _openingContact != null || _chatService.isLoadingChats) {
+      return;
+    }
+    final query = _searchQuery;
+    final selectedChat = _selectedChat;
+    setState(() => _openingContact = contact.username);
+    try {
+      final chat = await _getContactChat(api, contact);
+      if (!mounted || _searchQuery != query || _selectedChat != selectedChat) {
+        return;
+      }
+      _selectChat(chat);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('Не удалось открыть диалог. Попробуйте ещё раз.')),
+      );
+    } finally {
+      if (mounted) setState(() => _openingContact = null);
+    }
+  }
+
+  Future<void> _showNewChatDialog(BuildContext context) async {
+    final api = context.read<AuthState>().api;
+    if (api == null) return;
+    if (_chatService.contacts.isEmpty) unawaited(_loadChatContacts(api));
+
+    final wide = MediaQuery.sizeOf(context).width >= _wideChatBreakpoint;
+    final form = _NewChatSheet(
+      api: api,
+      openContact: (contact) => _getContactChat(api, contact),
+      autofocusSearch: wide,
+    );
+    final chat = wide
+        ? await showDialog<ChatItem>(
+            context: context,
+            builder: (_) => Dialog(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 560),
+                child: form,
+              ),
+            ),
+          )
+        : await showModalBottomSheet<ChatItem>(
+            context: context,
+            isScrollControlled: true,
+            useSafeArea: true,
+            builder: (_) => form,
+          );
+    if (mounted && chat != null) _selectChat(chat);
   }
 
   void _showCreateTopicDialog(BuildContext context) {
@@ -366,7 +482,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildChatSubtitle(ThemeData theme, ChatItem chat) {
+  Widget _buildChatSubtitle(ThemeData theme, ChatItem chat,
+      {bool editTopic = false}) {
     final typingUser = _chatService.getTypingUser(chat.id, _selectedTopic?.id ?? 0);
     if (typingUser != null && typingUser.isNotEmpty) {
       final typingText = chat.kind == 'direct'
@@ -384,13 +501,34 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       );
     }
 
-    if (chat.isForum && _selectedTopic != null) {
-      return Text(
-        '${_selectedTopic!.iconEmoji} ${_selectedTopic!.title}',
+    final topic = _selectedTopic;
+    if (chat.isForum && topic != null) {
+      final label = Text(
+        '${topic.iconEmoji} ${topic.title}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: TextStyle(
           fontSize: 11,
           color: theme.colorScheme.primary,
           fontWeight: FontWeight.w500,
+        ),
+      );
+      if (!editTopic || !_canManageTopics(context.read<AuthState>())) {
+        return label;
+      }
+      return Tooltip(
+        message: 'Управление текущей темой',
+        child: InkWell(
+          onTap: () => _showEditTopicDialog(context, topic),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(child: label),
+              const SizedBox(width: 4),
+              Icon(Icons.settings_outlined,
+                  size: 12, color: theme.colorScheme.primary),
+            ],
+          ),
         ),
       );
     }
@@ -440,39 +578,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final auth = context.watch<AuthState>();
     final myPresence = _chatService.getPresence(auth.username);
 
-    return InkWell(
-      borderRadius: BorderRadius.circular(20),
-      onTap: () => _showPresenceStatusDialog(context),
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: myPresence.statusColor.withValues(alpha: 0.5)),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 8,
-              height: 8,
+    return IconButton(
+      tooltip: 'Мой статус · ${myPresence.fullStatusDisplay}',
+      onPressed: () => _showPresenceStatusDialog(context),
+      icon: Stack(
+        children: [
+          const Icon(Icons.account_circle_outlined, size: 22),
+          Positioned(
+            right: 0,
+            bottom: 0,
+            child: DecoratedBox(
               decoration: BoxDecoration(
                 color: myPresence.statusColor,
                 shape: BoxShape.circle,
+                border: Border.all(color: theme.colorScheme.surface),
               ),
+              child: const SizedBox.square(dimension: 9),
             ),
-            const SizedBox(width: 6),
-            Text(
-              myPresence.statusLabel,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: theme.colorScheme.onSurface,
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -504,8 +628,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final width = MediaQuery.of(context).size.width;
-    final isWide = width >= 600;
+    final width = MediaQuery.sizeOf(context).width;
+    final isWide = width >= _wideChatBreakpoint;
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -524,21 +648,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildWideLayout(ThemeData theme, double width) {
-    final showTopicsSidebar = width >= 850 && _selectedChat?.isForum == true;
+    final showTopicsSidebar = _showTopicsSidebar(width);
 
     return Row(
       children: [
         SizedBox(
-          width: 290,
+          key: const ValueKey('chat-dialog-sidebar'),
+          width: _chatSidebarWidth(width),
           child: _buildChatList(theme),
         ),
-        VerticalDivider(width: 1, color: Colors.white.withValues(alpha: 0.08)),
+        VerticalDivider(width: 1, color: theme.colorScheme.outlineVariant),
         if (showTopicsSidebar) ...[
           SizedBox(
             width: 210,
             child: _buildTopicsList(theme),
           ),
-          VerticalDivider(width: 1, color: Colors.white.withValues(alpha: 0.08)),
+          VerticalDivider(width: 1, color: theme.colorScheme.outlineVariant),
         ],
         Expanded(
           child: _selectedChat != null
@@ -549,12 +674,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  double _chatSidebarWidth(double width) => (width * 0.30).clamp(286.0, 440.0);
+
+  bool _showTopicsSidebar(double width) =>
+      _selectedChat?.isForum == true && width - _chatSidebarWidth(width) >= 700;
+
   Widget _buildMobileLayout(ThemeData theme) {
     if (_selectedChat == null) {
       return _buildChatList(theme);
     }
     final displayTitle = _resolveChatTitle(_selectedChat!);
     final initials = _getInitials(displayTitle);
+    final compactDesktopHeader = WindowCaptionControls.isSupported &&
+        MediaQuery.sizeOf(context).width < 400;
 
     return PopScope(
       canPop: false,
@@ -596,39 +728,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            displayTitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                        if (_selectedChat?.isForum == true) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF0284C7).withValues(alpha: 0.25),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.5)),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(_selectedTopic?.iconEmoji ?? '💬', style: const TextStyle(fontSize: 10)),
-                                const SizedBox(width: 3),
-                                Text(
-                                  _selectedTopic?.title ?? 'Общий',
-                                  style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF38BDF8)),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ],
+                    Text(
+                      displayTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                     ),
                     if (_selectedChat != null)
                       _buildChatSubtitle(theme, _selectedChat!),
@@ -638,7 +742,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ],
           ),
           actions: [
-            if (_selectedCallChat != null) ...[
+            if (_selectedCallChat != null && !compactDesktopHeader) ...[
               IconButton(
                 icon: const Icon(Icons.phone_outlined),
                 tooltip: 'Аудиозвонок',
@@ -650,40 +754,54 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 onPressed: () => _startCall(isVideo: true),
               ),
             ],
-            PopupMenuButton<VoidCallback>(
-              tooltip: 'Действия с чатом',
-              onSelected: (action) => action(),
-              itemBuilder: (context) => [
-                PopupMenuItem(
-                  value: _showMediaSettingsDialog,
-                  child: const Text('Настройки камеры/микрофона'),
-                ),
-                PopupMenuItem(
-                  value: _showChatSettingsDialog,
-                  child: const Text('Настройки чата'),
-                ),
-                if (_selectedChat?.kind != 'direct')
-                  PopupMenuItem(
-                    value: () => _showMembersDialog(this.context),
-                    child: const Text('Участники и права'),
-                  ),
-                if (_selectedChat?.isForum == true)
-                  PopupMenuItem(
-                    value: () => _showTopicsBottomSheet(theme),
-                    child: const Text('Темы форума'),
-                  ),
-                PopupMenuItem(
-                  value: _confirmDeleteChat,
-                  child: const Text('Удалить диалог'),
-                ),
-              ],
-            ),
+            _buildChatActionsMenu(callsInMenu: compactDesktopHeader),
             if (WindowCaptionControls.isSupported)
               const WindowCaptionControls(),
           ],
         ),
         body: _buildChatArea(theme),
       ),
+    );
+  }
+
+  Widget _buildChatActionsMenu({bool callsInMenu = false}) {
+    return PopupMenuButton<VoidCallback>(
+      tooltip: 'Действия с чатом',
+      onSelected: (action) => action(),
+      itemBuilder: (_) => [
+        if (_selectedCallChat != null && callsInMenu) ...[
+          PopupMenuItem(
+            value: () => _startCall(isVideo: false),
+            child: const Text('Аудиозвонок'),
+          ),
+          PopupMenuItem(
+            value: () => _startCall(isVideo: true),
+            child: const Text('Видеозвонок'),
+          ),
+        ],
+        PopupMenuItem(
+          value: _showMediaSettingsDialog,
+          child: const Text('Настройки камеры/микрофона'),
+        ),
+        PopupMenuItem(
+          value: _showChatSettingsDialog,
+          child: const Text('Настройки чата'),
+        ),
+        if (_selectedChat?.kind != 'direct')
+          PopupMenuItem(
+            value: () => _showMembersDialog(context),
+            child: const Text('Участники и права'),
+          ),
+        if (_selectedChat?.isForum == true)
+          PopupMenuItem(
+            value: _showTopicsBottomSheet,
+            child: const Text('Темы форума'),
+          ),
+        PopupMenuItem(
+          value: _confirmDeleteChat,
+          child: const Text('Удалить диалог'),
+        ),
+      ],
     );
   }
 
@@ -712,17 +830,62 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Widget _buildChatList(ThemeData theme) {
     final chats = _chatService.chats;
-    final filteredChats = ChatService.filterChatList(
-      chats,
-      query: _searchQuery,
-      category: _selectedCategory,
-    );
+    final contacts = _chatService.contacts;
+    final currentUsername = context.read<AuthState>().username.toLowerCase();
+    final contactsByPeer = <String, ChatContact>{
+      for (final contact in contacts) ...{
+        if (contact.id.isNotEmpty) contact.id.toLowerCase(): contact,
+        if (contact.username.isNotEmpty)
+          contact.username.toLowerCase(): contact,
+      },
+    };
+    final terms = _chatSearchTerms(_searchQuery);
+    final searching = terms.isNotEmpty;
+    final filteredChats = searching
+        ? chats.where((chat) {
+            final contact = chat.kind == 'direct'
+                ? contactsByPeer[_displayPeerKey(chat)]
+                : null;
+            return _matchesChatSearch(terms, [
+              chat.title,
+              chat.description,
+              chat.peerUserId,
+              if (contact != null) ...[contact.username, contact.displayName],
+            ]);
+          }).toList()
+        : ChatService.filterChatList(chats, category: _selectedCategory);
+    final existingPeers = {
+      for (final chat in chats)
+        if (chat.kind == 'direct') chat.peerUserId.toLowerCase(),
+    };
+    final matchedContacts = searching
+        ? contacts.where((contact) {
+            final username = contact.username.toLowerCase();
+            final contactId = contact.id.toLowerCase();
+            return username.isNotEmpty &&
+                username != currentUsername &&
+                !existingPeers.contains(username) &&
+                (contactId.isEmpty || !existingPeers.contains(contactId)) &&
+                _matchesChatSearch(terms,
+                    [contact.username, contact.displayName, contact.title]);
+          }).toList()
+        : const <ChatContact>[];
+    final loading =
+        _chatService.isLoadingChats || (searching && _loadingChatContacts);
+
+    void clearSearch() {
+      if (_searchQuery.isEmpty) return;
+      _searchController.clear();
+      setState(() => _searchQuery = '');
+    }
 
     return Scaffold(
-      backgroundColor: const Color(0xEB0B0F19).withValues(alpha: 0.75),
+      backgroundColor: theme.colorScheme.surface.withValues(alpha: 0.88),
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
+        leadingWidth: 44,
+        titleSpacing: 12,
         leading: Navigator.of(context).canPop()
             ? IconButton(
                 icon: const Icon(Icons.arrow_back),
@@ -730,281 +893,279 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 onPressed: () => Navigator.of(context).maybePop(),
               )
             : null,
-        title: const Text('Диалоги', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+        title: const Text(
+          'Диалоги',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+        ),
         actions: [
           IconButton(
-            icon: const Icon(Icons.add_comment_outlined, size: 20),
+            icon: const Icon(Icons.edit_outlined, size: 20),
             tooltip: 'Новый чат',
-            onPressed: () => _showNewChatDialog(context),
+            onPressed: _openingContact == null
+                ? () => _showNewChatDialog(context)
+                : null,
           ),
           _buildMyStatusAction(theme),
           PopupMenuButton<String>(
             icon: const Icon(Icons.more_vert, size: 20),
-            tooltip: 'Ещё',
+            tooltip: 'Действия со списком диалогов',
             onSelected: (val) {
               if (val == 'settings') {
                 _showChatSettingsDialog();
               } else if (val == 'refresh') {
-                final auth = context.read<AuthState>();
-                if (auth.api != null) _chatService.loadChats(auth.api!);
+                final api = context.read<AuthState>().api;
+                if (api == null) return;
+                _chatService.loadChats(api);
+                _loadChatContacts(api);
               }
             },
-            itemBuilder: (ctx) => [
-              const PopupMenuItem(
+            itemBuilder: (ctx) => const [
+              PopupMenuItem(
                 value: 'refresh',
-                child: Row(
-                  children: [
-                    Icon(Icons.refresh, size: 18),
-                    SizedBox(width: 8),
-                    Text('Обновить'),
-                  ],
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.refresh, size: 18),
+                  title: Text('Обновить'),
                 ),
               ),
-              const PopupMenuItem(
+              PopupMenuItem(
                 value: 'settings',
-                child: Row(
-                  children: [
-                    Icon(Icons.tune_outlined, size: 18),
-                    SizedBox(width: 8),
-                    Text('Настройки'),
-                  ],
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.tune_outlined, size: 18),
+                  title: Text('Настройки'),
                 ),
               ),
             ],
           ),
         ],
       ),
-      body: _chatService.isLoadingChats && chats.isEmpty
-          ? const Center(child: CircularProgressIndicator())
-          : Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  child: TextField(
-                    controller: _searchController,
-                    decoration: InputDecoration(
-                      hintText: 'Поиск диалогов...',
-                      prefixIcon: const Icon(Icons.search, size: 20),
-                      suffixIcon: _searchQuery.isNotEmpty
-                          ? IconButton(
-                              icon: const Icon(Icons.clear, size: 18),
-                              onPressed: () {
-                                _searchController.clear();
-                                setState(() => _searchQuery = '');
-                              },
-                            )
-                          : null,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                      filled: true,
-                      fillColor: const Color(0xFF1E293B).withValues(alpha: 0.6),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: CallbackShortcuts(
+              bindings: {
+                const SingleActivator(LogicalKeyboardKey.escape): clearSearch,
+              },
+              child: TextField(
+                key: const ValueKey('chat-dialog-search'),
+                controller: _searchController,
+                textInputAction: TextInputAction.search,
+                decoration: InputDecoration(
+                  hintText: 'Диалоги и сотрудники',
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  suffixIcon: _searchQuery.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.clear, size: 18),
+                          tooltip: 'Очистить поиск',
+                          onPressed: clearSearch,
+                        )
+                      : null,
+                  isDense: true,
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  filled: true,
+                  fillColor: theme.colorScheme.surfaceContainerHighest
+                      .withValues(alpha: 0.65),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+                onChanged: (val) => setState(() => _searchQuery = val),
+                onSubmitted: (_) {
+                  if (!searching ||
+                      filteredChats.length + matchedContacts.length != 1) {
+                    return;
+                  }
+                  if (filteredChats.isNotEmpty) {
+                    _selectChat(filteredChats.single);
+                  } else {
+                    _openSearchContact(matchedContacts.single);
+                  }
+                },
+              ),
+            ),
+          ),
+          if (!searching)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Wrap(
+                  spacing: 6,
+                  children: [
+                    _buildCategoryChip('all', 'Все', chats.length),
+                    _buildCategoryChip('direct', 'Личные',
+                        chats.where((c) => c.kind == 'direct').length),
+                    _buildCategoryChip('forum', 'Форумы',
+                        chats.where((c) => c.isForum).length),
+                    _buildCategoryChip('unread', 'Непрочитанные',
+                        chats.where((c) => c.unreadCount > 0).length),
+                  ],
+                ),
+              ),
+            ),
+          if (loading) const LinearProgressIndicator(minHeight: 2),
+          Expanded(
+            child: filteredChats.isEmpty && matchedContacts.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text(
+                        loading
+                            ? 'Загрузка…'
+                            : searching
+                                ? 'Диалоги и сотрудники не найдены'
+                                : 'Нет диалогов в этой категории',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            color: theme.colorScheme.onSurfaceVariant),
                       ),
                     ),
-                    onChanged: (val) => setState(() => _searchQuery = val),
-                  ),
-                ),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Row(
-                    children: [
-                      _buildCategoryChip('all', 'Все', chats.length),
-                      const SizedBox(width: 6),
-                      _buildCategoryChip(
-                        'direct',
-                        'Личные',
-                        chats.where((c) => c.kind == 'direct').length,
+                  )
+                : CustomScrollView(
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    slivers: [
+                      if (searching && filteredChats.isNotEmpty)
+                        const SliverToBoxAdapter(
+                          child: _ChatSearchSection(title: 'Диалоги'),
+                        ),
+                      SliverList.separated(
+                        itemCount: filteredChats.length,
+                        separatorBuilder: (_, __) => const Divider(height: 1),
+                        itemBuilder: (context, index) {
+                          final chat = filteredChats[index];
+                          final contact = chat.kind == 'direct'
+                              ? contactsByPeer[_displayPeerKey(chat)]
+                              : null;
+                          return _buildChatRow(theme, chat, contact);
+                        },
                       ),
-                      const SizedBox(width: 6),
-                      _buildCategoryChip(
-                        'forum',
-                        'Форумы',
-                        chats.where((c) => c.isForum).length,
-                      ),
-                      const SizedBox(width: 6),
-                      _buildCategoryChip(
-                        'unread',
-                        'Непрочитанные',
-                        chats.where((c) => c.unreadCount > 0).length,
-                      ),
+                      if (matchedContacts.isNotEmpty) ...[
+                        const SliverToBoxAdapter(
+                          child: _ChatSearchSection(title: 'Сотрудники'),
+                        ),
+                        SliverList.separated(
+                          itemCount: matchedContacts.length,
+                          separatorBuilder: (_, __) => const Divider(height: 1),
+                          itemBuilder: (context, index) {
+                            final contact = matchedContacts[index];
+                            return _ChatContactTile(
+                              key: ValueKey(
+                                  'chat-search-contact-${contact.username}'),
+                              contact: contact,
+                              opening: _openingContact == contact.username,
+                              onTap: _openingContact == null &&
+                                      !_chatService.isLoadingChats
+                                  ? () => _openSearchContact(contact)
+                                  : null,
+                            );
+                          },
+                        ),
+                      ],
                     ],
                   ),
-                ),
-                const SizedBox(height: 6),
-                Expanded(
-                  child: filteredChats.isEmpty
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Container(
-                                  width: 64,
-                                  height: 64,
-                                  decoration: BoxDecoration(
-                                    color: theme.colorScheme.primary.withValues(alpha: 0.12),
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: Icon(
-                                    _searchQuery.isNotEmpty
-                                        ? Icons.search_off_rounded
-                                        : Icons.forum_rounded,
-                                    size: 32,
-                                    color: theme.colorScheme.primary,
-                                  ),
-                                ),
-                                const SizedBox(height: 16),
-                                Text(
-                                  _searchQuery.isNotEmpty
-                                      ? 'Диалоги не найдены'
-                                      : 'Корпоративный мессенджер',
-                                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  _searchQuery.isNotEmpty
-                                      ? 'Попробуйте изменить поисковый запрос или фильтр.'
-                                      : 'Общайтесь с коллегами, обсуждайте проекты в тематических форумах и звоните через P2P.',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(fontSize: 13, color: theme.colorScheme.onSurfaceVariant),
-                                ),
-                                if (_searchQuery.isEmpty) ...[
-                                  const SizedBox(height: 20),
-                                  FilledButton.icon(
-                                    onPressed: () => _showNewChatDialog(context),
-                                    icon: const Icon(Icons.person_add_alt_1_outlined),
-                                    label: const Text('Написать коллеге'),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        )
-                      : ListView.separated(
-                          itemCount: filteredChats.length,
-                          separatorBuilder: (_, __) => Divider(
-                            height: 1,
-                            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.3),
-                          ),
-                          itemBuilder: (context, index) {
-                            final chat = filteredChats[index];
-                    final isSelected = _selectedChat?.id == chat.id;
-                    final displayTitle = _resolveChatTitle(chat);
-                    final initials = _getInitials(displayTitle);
+          ),
+        ],
+      ),
+    );
+  }
 
-                    return ListTile(
-                      selected: isSelected,
-                      selectedTileColor: theme.colorScheme.primaryContainer.withValues(alpha: 0.2),
-                      leading: Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          CircleAvatar(
-                            backgroundColor: chat.isForum
-                                ? theme.colorScheme.tertiaryContainer
-                                : (chat.kind == 'direct'
-                                    ? theme.colorScheme.primaryContainer
-                                    : theme.colorScheme.secondaryContainer),
-                            foregroundColor: chat.isForum
-                                ? theme.colorScheme.onTertiaryContainer
-                                : (chat.kind == 'direct'
-                                    ? theme.colorScheme.onPrimaryContainer
-                                    : theme.colorScheme.onSecondaryContainer),
-                            child: Text(
-                              chat.isForum ? '🏛️' : initials,
-                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                            ),
-                          ),
-                          if (chat.kind == 'direct') ...[
-                            Builder(
-                              builder: (_) {
-                                final peer = chat.peerUserId.isNotEmpty ? chat.peerUserId : chat.title;
-                                final p = _chatService.getPresence(peer);
-                                return Positioned(
-                                  right: -1,
-                                  bottom: -1,
-                                  child: Container(
-                                    width: 10,
-                                    height: 10,
-                                    decoration: BoxDecoration(
-                                      color: p.statusColor,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: theme.colorScheme.surface,
-                                        width: 1.5,
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ],
-                        ],
-                      ),
-                      title: Text(
-                        displayTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-                      ),
-                      subtitle: chat.description.isNotEmpty
-                          ? Text(
-                              chat.description,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            )
-                          : null,
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (chat.unreadCount > 0)
-                            Badge(
-                              label: Text('${chat.unreadCount}'),
-                              backgroundColor: theme.colorScheme.primary,
-                            ),
-                          PopupMenuButton<String>(
-                            icon: const Icon(Icons.more_vert, size: 18),
-                            tooltip: 'Действия',
-                            onSelected: (val) {
-                              if (val == 'delete') {
-                                _confirmDeleteChat(chat);
-                              }
-                            },
-                            itemBuilder: (ctx) => [
-                              const PopupMenuItem(
-                                value: 'delete',
-                                child: Row(
-                                  children: [
-                                    Icon(Icons.delete_outline, size: 18, color: Colors.red),
-                                    SizedBox(width: 8),
-                                    Text('Удалить диалог', style: TextStyle(color: Colors.red)),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                      onTap: () => _selectChat(chat),
-                      onLongPress: () => _confirmDeleteChat(chat),
-                    );
-                  },
+  Widget _buildChatRow(ThemeData theme, ChatItem chat, ChatContact? contact) {
+    final displayTitle = _chatTitle(chat, contact);
+    final isDirect = chat.kind == 'direct';
+    final presence =
+        isDirect ? _chatService.getPresence(chat.peerUserId) : null;
+    final subtitle =
+        contact != null ? '@${contact.username}' : chat.description;
+
+    return ListTile(
+      key: ValueKey('chat-dialog-${chat.id}'),
+      selected: _selectedChat?.id == chat.id,
+      selectedTileColor:
+          theme.colorScheme.primaryContainer.withValues(alpha: 0.35),
+      contentPadding: const EdgeInsetsDirectional.only(start: 12, end: 6),
+      horizontalTitleGap: 10,
+      minVerticalPadding: 8,
+      leading: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          CircleAvatar(
+            backgroundColor: chat.isForum
+                ? theme.colorScheme.tertiaryContainer
+                : isDirect
+                    ? theme.colorScheme.primaryContainer
+                    : theme.colorScheme.secondaryContainer,
+            foregroundColor: chat.isForum
+                ? theme.colorScheme.onTertiaryContainer
+                : isDirect
+                    ? theme.colorScheme.onPrimaryContainer
+                    : theme.colorScheme.onSecondaryContainer,
+            child: Text(chat.isForum ? '🏛️' : _getInitials(displayTitle)),
+          ),
+          if (presence != null)
+            Positioned(
+              right: 0,
+              bottom: 0,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: presence.statusColor,
+                  shape: BoxShape.circle,
+                  border:
+                      Border.all(color: theme.colorScheme.surface, width: 1.5),
+                ),
+                child: const SizedBox.square(dimension: 10),
+              ),
+            ),
+        ],
+      ),
+      title: Tooltip(
+        message: displayTitle,
+        excludeFromSemantics: true,
+        child: Text(
+          displayTitle,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+        ),
+      ),
+      subtitle: subtitle.isEmpty
+          ? null
+          : Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (chat.unreadCount > 0)
+            Semantics(
+              label: 'Непрочитанных сообщений: ${chat.unreadCount}',
+              excludeSemantics: true,
+              child: Badge.count(count: chat.unreadCount),
+            ),
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert, size: 18),
+            tooltip: 'Действия с диалогом «$displayTitle»',
+            onSelected: (_) => _confirmDeleteChat(chat),
+            itemBuilder: (ctx) => [
+              PopupMenuItem(
+                value: 'delete',
+                child: Text(
+                  'Удалить диалог',
+                  style: TextStyle(color: theme.colorScheme.error),
                 ),
               ),
             ],
           ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => _showNewChatDialog(context),
-        tooltip: 'Новый чат',
-        child: const Icon(Icons.edit_outlined),
+        ],
       ),
+      onTap: () => _selectChat(chat),
+      onLongPress: () => _confirmDeleteChat(chat),
     );
   }
 
@@ -1077,7 +1238,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _showTopicsBottomSheet(ThemeData theme) {
+  void _showTopicsBottomSheet() {
     if (_selectedChat == null) return;
     final topics = _chatService.getTopics(_selectedChat!.id);
 
@@ -1235,17 +1396,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final messages = _chatService.getMessages(chatId, topicId);
     final auth = context.read<AuthState>();
     final currentUsername = auth.username;
-    final currentDisplayName = auth.displayName;
     final currentUserId = auth.currentUser?['id']?.toString() ?? '';
-    final isWide = MediaQuery.of(context).size.width >= 600;
+    final width = MediaQuery.sizeOf(context).width;
+    final isWide = width >= _wideChatBreakpoint;
+    final showTopicsSidebar = _showTopicsSidebar(width);
 
     return Stack(
       children: [
         Column(
           children: [
             if (isWide && _selectedChat != null)
-              _buildWideChatHeader(theme),
-            if (_selectedChat?.isForum == true)
+              LayoutBuilder(
+                builder: (_, constraints) => _buildWideChatHeader(theme,
+                    compact: constraints.maxWidth < 600),
+              ),
+            if (_selectedChat?.isForum == true && !showTopicsSidebar)
               _buildHorizontalTopicsBar(theme),
             Expanded(
               child: messages.isEmpty
@@ -1262,9 +1427,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       itemCount: messages.length,
                       itemBuilder: (context, index) {
                         final msg = messages[index];
-                        final isMe = (currentUserId.isNotEmpty && msg.senderId == currentUserId) ||
-                            (currentDisplayName.isNotEmpty && msg.senderName == currentDisplayName) ||
-                            (currentUsername.isNotEmpty && (msg.senderName == currentUsername || msg.senderId == currentUsername));
+                        final isMe =
+                            (currentUserId.isNotEmpty && msg.senderId == currentUserId) ||
+                            (currentUsername.isNotEmpty &&
+                                msg.senderId.toLowerCase() == currentUsername.toLowerCase());
                         return _buildMessageBubble(theme, msg, isMe);
                       },
                     ),
@@ -1290,11 +1456,19 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Widget _buildMessageBubble(ThemeData theme, ChatMessage msg, bool isMe) {
     final timeStr = '${msg.createdAt.hour.toString().padLeft(2, '0')}:${msg.createdAt.minute.toString().padLeft(2, '0')}';
     final senderTitle = _resolveSenderName(msg);
+    final actions = _messageActions(msg, isMe);
+    final canAct = actions.isNotEmpty;
 
     return Align(
       alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
       child: GestureDetector(
-        onLongPress: () => _showMessageContextMenu(theme, msg, isMe),
+        onLongPress: canAct
+            ? () => _showMessageContextMenu(msg, isMe, actions)
+            : null,
+        onSecondaryTapUp: canAct
+            ? (details) => _showMessageContextMenu(
+                  msg, isMe, actions, position: details.globalPosition)
+            : null,
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 4),
           constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.75),
@@ -1503,6 +1677,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       },
                     ),
                   ],
+                  if (canAct)
+                    PopupMenuButton<_MessageAction>(
+                      key: ValueKey('message-actions-${msg.id}'),
+                      tooltip: 'Действия с сообщением',
+                      icon: Icon(
+                        Icons.more_horiz,
+                        size: 18,
+                        color: isMe ? Colors.white70 : theme.colorScheme.onSurfaceVariant,
+                      ),
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(36, 36),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onSelected: (action) => _performMessageAction(action, msg, isMe),
+                      itemBuilder: (_) => _messageMenuItems(actions),
+                    ),
                 ],
               ),
             ],
@@ -1512,85 +1703,169 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _showMessageContextMenu(ThemeData theme, ChatMessage msg, bool isMe) {
-    showModalBottomSheet<void>(
-      context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (ctx) {
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.reply),
-                title: const Text('Ответить'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  setState(() {
-                    _replyingTo = msg;
-                    _editingMessage = null;
-                  });
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.forward),
-                title: const Text('Переслать'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _showForwardDialog(msg);
-                },
-              ),
-              if (isMe && (msg.kind == 'text' || msg.kind == 'file'))
-                ListTile(
-                  leading: const Icon(Icons.edit_outlined),
-                  title: const Text('Редактировать'),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    setState(() {
-                      _editingMessage = msg;
-                      _replyingTo = null;
-                      _textController.text = msg.body;
-                    });
-                  },
-                ),
-              ListTile(
-                leading: const Icon(Icons.copy_outlined),
-                title: const Text('Копировать текст'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  Clipboard.setData(ClipboardData(text: msg.body));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Текст скопирован')),
-                  );
-                },
-              ),
-              ListTile(
-                leading: Icon(Icons.delete_outline, color: theme.colorScheme.error),
-                title: Text(
-                  'Удалить',
-                  style: TextStyle(color: theme.colorScheme.error),
-                ),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _confirmDeleteMessage(msg, isMe);
-                },
-              ),
-            ],
-          ),
-        );
-      },
+  List<_MessageAction> _messageActions(ChatMessage msg, bool isMe) {
+    if (msg.id <= 0 || msg.deletedAt != null) return const [];
+    final role = _messageRoomRole(msg.chatId);
+    final canWrite = role != 'viewer' && role != 'read_only';
+    final canReply = canWrite &&
+        (_selectedTopic?.isClosed != true ||
+            role == 'admin' ||
+            role == 'moderator');
+    final isContent = !const {'system', 'secret', 'link_call', 'action_card'}
+        .contains(msg.kind);
+    return [
+      if (isContent && canReply) _MessageAction.reply,
+      if (isContent &&
+          msg.body.trim().isNotEmpty &&
+          !_isDefaultAttachmentBody(msg))
+        _MessageAction.copy,
+      if (isContent) _MessageAction.forward,
+      if (isMe && canWrite && (msg.kind == 'text' || msg.kind == 'file'))
+        _MessageAction.edit,
+      _MessageAction.delete,
+    ];
+  }
+
+  String _messageRoomRole(String chatId) {
+    for (final chat in _chatService.chats) {
+      if (chat.id == chatId) return chat.myRole.toLowerCase();
+    }
+    return _selectedChat?.id == chatId
+        ? _selectedChat!.myRole.toLowerCase()
+        : '';
+  }
+
+  List<PopupMenuEntry<_MessageAction>> _messageMenuItems(
+      List<_MessageAction> actions) {
+    return actions
+        .map((action) => PopupMenuItem(
+              value: action,
+              child: _messageActionLabel(action),
+            ))
+        .toList();
+  }
+
+  Widget _messageActionLabel(_MessageAction action) {
+    final (icon, label) = switch (action) {
+      _MessageAction.reply => (Icons.reply, 'Ответить'),
+      _MessageAction.copy => (Icons.copy_outlined, 'Копировать текст'),
+      _MessageAction.forward => (Icons.forward, 'Переслать'),
+      _MessageAction.edit => (Icons.edit_outlined, 'Редактировать'),
+      _MessageAction.delete => (Icons.delete_outline, 'Удалить'),
+    };
+    final color = action == _MessageAction.delete
+        ? Theme.of(context).colorScheme.error
+        : null;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 20, color: color),
+        const SizedBox(width: 12),
+        Flexible(child: Text(label, style: TextStyle(color: color))),
+      ],
     );
+  }
+
+  Future<void> _showMessageContextMenu(
+    ChatMessage msg,
+    bool isMe,
+    List<_MessageAction> actions, {
+    Offset? position,
+  }) async {
+    final _MessageAction? action;
+    if (position != null) {
+      final overlay =
+          Overlay.of(context).context.findRenderObject() as RenderBox;
+      final anchor = overlay.globalToLocal(position);
+      action = await showMenu<_MessageAction>(
+        context: context,
+        position: RelativeRect.fromSize(anchor & Size.zero, overlay.size),
+        items: _messageMenuItems(actions),
+      );
+    } else {
+      action = await showModalBottomSheet<_MessageAction>(
+        context: context,
+        showDragHandle: true,
+        builder: (sheetContext) => SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final option in actions)
+                  ListTile(
+                    title: _messageActionLabel(option),
+                    onTap: () => Navigator.pop(sheetContext, option),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    if (mounted && action != null) {
+      await _performMessageAction(action, msg, isMe);
+    }
+  }
+
+  Future<void> _performMessageAction(
+    _MessageAction action,
+    ChatMessage msg,
+    bool isMe,
+  ) async {
+    if (!_messageActions(msg, isMe).contains(action)) return;
+    final sameThread = _selectedChat?.id == msg.chatId &&
+        (_selectedTopic?.id ?? 0) == msg.topicId;
+    switch (action) {
+      case _MessageAction.reply:
+        if (!sameThread) return;
+        final key = _draftKey!;
+        if (_editingMessage != null) _restoreDraftAfterEdit(key);
+        setState(() => _replyingTo = msg);
+        _composerFocus.requestFocus();
+      case _MessageAction.copy:
+        try {
+          await Clipboard.setData(ClipboardData(text: msg.body));
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Текст скопирован')),
+            );
+          }
+        } catch (_) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Не удалось скопировать текст')),
+            );
+          }
+        }
+      case _MessageAction.forward:
+        _showForwardDialog(msg);
+      case _MessageAction.edit:
+        if (!sameThread) return;
+        final key = _draftKey!;
+        if (_editingMessage == null) _draftsBeforeEdit[key] = _currentDraft;
+        setState(() {
+          _editingMessage = msg;
+          _replyingTo = null;
+          _textController.value = TextEditingValue(
+            text: msg.body,
+            selection: TextSelection.collapsed(offset: msg.body.length),
+          );
+        });
+        _composerFocus.requestFocus();
+      case _MessageAction.delete:
+        await _confirmDeleteMessage(msg, isMe);
+    }
   }
 
   Future<void> _confirmDeleteMessage(ChatMessage msg, bool isMe) async {
     final auth = context.read<AuthState>();
-    if (auth.api == null || _selectedChat == null) return;
+    final api = auth.api;
+    if (api == null) return;
 
-    final isAdmin = auth.isAdmin;
-    final canDeleteEveryone = isMe || isAdmin;
-    bool forEveryone = canDeleteEveryone;
+    final role = _messageRoomRole(msg.chatId);
+    final canDeleteEveryone =
+        isMe || auth.isAdmin || role == 'admin' || role == 'moderator';
+    bool forEveryone = false;
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1610,7 +1885,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       contentPadding: EdgeInsets.zero,
                       value: forEveryone,
                       title: const Text('Удалить для всех'),
-                      subtitle: const Text('Сообщение будет удалено у всех участников чата'),
+                      subtitle: const Text(
+                          'Сообщение будет удалено у всех участников чата'),
                       onChanged: (val) {
                         setDialogState(() {
                           forEveryone = val ?? false;
@@ -1633,7 +1909,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   onPressed: () => Navigator.pop(ctx, true),
                   child: Text(
                     'Удалить',
-                    style: TextStyle(color: Theme.of(context).colorScheme.error),
+                    style:
+                        TextStyle(color: Theme.of(context).colorScheme.error),
                   ),
                 ),
               ],
@@ -1646,10 +1923,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (confirmed == true && mounted) {
       try {
         await _chatService.deleteMessage(
-          auth.api!,
-          _selectedChat!.id,
+          api,
+          msg.chatId,
           msg.id,
-          topicId: _selectedTopic?.id ?? 0,
+          topicId: msg.topicId,
           forEveryone: forEveryone,
         );
       } catch (e) {
@@ -1662,65 +1939,37 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _showForwardDialog(ChatMessage msg) {
-    final auth = context.read<AuthState>();
-    if (auth.api == null) return;
-
-    showDialog<void>(
+  Future<void> _showForwardDialog(ChatMessage msg) async {
+    final api = context.read<AuthState>().api;
+    if (api == null) return;
+    final destination = await showDialog<String>(
       context: context,
-      builder: (ctx) {
-        return AlertDialog(
-          title: const Text('Переслать сообщение в...'),
-          content: SizedBox(
-            width: double.maxFinite,
-            height: 300,
-            child: ListView.builder(
-              itemCount: _chatService.chats.length,
-              itemBuilder: (context, i) {
-                final chat = _chatService.chats[i];
-                final title = _resolveChatTitle(chat);
-                return ListTile(
-                  leading: CircleAvatar(
-                    child: Text(title.isNotEmpty ? title[0].toUpperCase() : '?'),
-                  ),
-                  title: Text(title),
-                  subtitle: Text(chat.isForum ? '🏛️ Форум' : (chat.kind == 'direct' ? 'Личный диалог' : 'Группа')),
-                  onTap: () async {
-                    final messenger = ScaffoldMessenger.of(context);
-                    Navigator.pop(ctx);
-                    try {
-                      await _chatService.forwardMessage(
-                        auth.api!,
-                        chat.id,
-                        targetTopicId: 0,
-                        originalMessage: msg,
-                      );
-                      if (mounted) {
-                        messenger.showSnackBar(
-                          SnackBar(content: Text('Переслано в "$title"')),
-                        );
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        messenger.showSnackBar(
-                          const SnackBar(content: Text('Ошибка пересылки сообщения')),
-                        );
-                      }
-                    }
-                  },
-                );
-              },
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Отмена'),
-            ),
-          ],
-        );
-      },
+      barrierDismissible: false,
+      builder: (context) => _ForwardMessageDialog(
+        chats: _chatService.chats.where((chat) {
+          final role = chat.myRole.toLowerCase();
+          return role != 'viewer' && role != 'read_only';
+        }).toList(),
+        titleOf: _resolveChatTitle,
+        loadTopics: (chat) => _chatService.loadTopics(
+          api,
+          chat.id,
+          throwOnError: true,
+        ),
+        send: (chat, topicId, clientMsgId) => _chatService.forwardMessage(
+          api,
+          chat.id,
+          targetTopicId: topicId,
+          originalMessage: msg,
+          clientMsgId: clientMsgId,
+        ),
+      ),
     );
+    if (mounted && destination != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Переслано в «$destination»')),
+      );
+    }
   }
 
   bool _isUuid(String s) {
@@ -1728,12 +1977,27 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   String _resolveChatTitle(ChatItem chat) {
-    final title = chat.title.trim();
-    for (final c in _chatService.contacts) {
-      if (c.id == title || c.username.toLowerCase() == title.toLowerCase()) {
-        return c.displayName.isNotEmpty ? c.displayName : c.username;
+    if (chat.kind == 'direct') {
+      final key = _displayPeerKey(chat);
+      for (final contact in _chatService.contacts) {
+        if (key.isNotEmpty &&
+            (contact.id.toLowerCase() == key ||
+                contact.username.toLowerCase() == key)) {
+          return _chatTitle(chat, contact);
+        }
       }
     }
+    return _chatTitle(chat, null);
+  }
+
+  String _displayPeerKey(ChatItem chat) {
+    final peer = chat.peerUserId.trim();
+    return (peer.isNotEmpty ? peer : chat.title.trim()).toLowerCase();
+  }
+
+  String _chatTitle(ChatItem chat, ChatContact? contact) {
+    if (contact != null) return _chatContactName(contact);
+    final title = chat.title.trim();
     if (_isUuid(title)) {
       return 'Диалог с сотрудником';
     }
@@ -1767,8 +2031,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final auth = context.read<AuthState>();
     final isTopicClosed = _selectedTopic?.isClosed == true;
     final isManager = _canManageTopics(auth);
+    final role = _messageRoomRole(_selectedChat?.id ?? '');
+    final isReadOnly = role == 'viewer' || role == 'read_only';
 
-    if (isTopicClosed && !isManager) {
+    if (isReadOnly || (isTopicClosed && !isManager && _editingMessage == null)) {
       return Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         decoration: BoxDecoration(
@@ -1789,7 +2055,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 Icon(Icons.lock_outline_rounded, size: 18, color: theme.colorScheme.error),
                 const SizedBox(width: 8),
                 Text(
-                  'Тема закрыта для новых сообщений',
+                  isReadOnly
+                      ? 'Только чтение'
+                      : 'Тема закрыта для новых сообщений',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
@@ -1879,10 +2147,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       icon: const Icon(Icons.close, size: 18),
                       tooltip: 'Отменить редактирование',
                       onPressed: () {
-                        setState(() {
-                          _editingMessage = null;
-                          _textController.clear();
-                        });
+                        final key = _draftKey;
+                        if (key != null) _restoreDraftAfterEdit(key);
                       },
                     ),
                   ],
@@ -1998,6 +2264,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     },
                     child: TextField(
                       controller: _textController,
+                      focusNode: _composerFocus,
                       maxLines: 4,
                       minLines: 1,
                       textInputAction: TextInputAction.newline,
@@ -2038,7 +2305,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildWideChatHeader(ThemeData theme) {
+  Widget _buildWideChatHeader(ThemeData theme, {required bool compact}) {
     if (_selectedChat == null) return const SizedBox.shrink();
     final chatTitle = _resolveChatTitle(_selectedChat!);
     final initials = _getInitials(chatTitle);
@@ -2068,59 +2335,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        chatTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                      ),
-                    ),
-                    if (_selectedChat!.isForum) ...[
-                      const SizedBox(width: 8),
-                      InkWell(
-                        onTap: (_canManageTopics(context.read<AuthState>()) && _selectedTopic != null)
-                            ? () => _showEditTopicDialog(context, _selectedTopic!)
-                            : null,
-                        borderRadius: BorderRadius.circular(10),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF0284C7).withValues(alpha: 0.25),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.5)),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (_selectedTopic?.isPinned == true) ...[
-                                const Text('📌', style: TextStyle(fontSize: 10)),
-                                const SizedBox(width: 3),
-                              ],
-                              if (_selectedTopic?.isClosed == true) ...[
-                                const Text('🔒', style: TextStyle(fontSize: 10)),
-                                const SizedBox(width: 3),
-                              ],
-                              Text(_selectedTopic?.iconEmoji ?? '💬', style: const TextStyle(fontSize: 11)),
-                              const SizedBox(width: 4),
-                              Text(
-                                _selectedTopic?.title ?? 'Общий',
-                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF38BDF8)),
-                              ),
-                              if (_canManageTopics(context.read<AuthState>()) && _selectedTopic != null) ...[
-                                const SizedBox(width: 4),
-                                const Icon(Icons.settings_outlined, size: 12, color: Color(0xFF38BDF8)),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
+                Text(
+                  chatTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 ),
-                _buildChatSubtitle(theme, _selectedChat!),
+                _buildChatSubtitle(theme, _selectedChat!, editTopic: true),
               ],
             ),
           ),
@@ -2136,27 +2357,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               onPressed: () => _startCall(isVideo: true),
             ),
           ],
-          IconButton(
-            icon: const Icon(Icons.settings_voice_outlined),
-            tooltip: 'Настройки звонков',
-            onPressed: _showMediaSettingsDialog,
-          ),
-          IconButton(
-            icon: const Icon(Icons.tune_outlined),
-            tooltip: 'Настройки чата',
-            onPressed: _showChatSettingsDialog,
-          ),
-          if (_selectedChat?.kind != 'direct')
+          if (compact)
+            _buildChatActionsMenu()
+          else ...[
             IconButton(
-              icon: const Icon(Icons.people_outline_rounded),
-              tooltip: 'Участники и права',
-              onPressed: () => _showMembersDialog(context),
+              icon: const Icon(Icons.settings_voice_outlined),
+              tooltip: 'Настройки звонков',
+              onPressed: _showMediaSettingsDialog,
             ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline),
-            tooltip: 'Удалить диалог',
-            onPressed: _confirmDeleteChat,
-          ),
+            IconButton(
+              icon: const Icon(Icons.tune_outlined),
+              tooltip: 'Настройки чата',
+              onPressed: _showChatSettingsDialog,
+            ),
+            if (_selectedChat?.kind != 'direct')
+              IconButton(
+                icon: const Icon(Icons.people_outline_rounded),
+                tooltip: 'Участники и права',
+                onPressed: () => _showMembersDialog(context),
+              ),
+            IconButton(
+              icon: const Icon(Icons.delete_outline),
+              tooltip: 'Удалить диалог',
+              onPressed: _confirmDeleteChat,
+            ),
+          ],
           if (WindowCaptionControls.isSupported)
             const WindowCaptionControls(),
         ],
@@ -2863,33 +3088,283 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 }
 
+class _ForwardMessageDialog extends StatefulWidget {
+  const _ForwardMessageDialog({
+    required this.chats,
+    required this.titleOf,
+    required this.loadTopics,
+    required this.send,
+  });
+
+  final List<ChatItem> chats;
+  final String Function(ChatItem) titleOf;
+  final Future<List<TopicItem>> Function(ChatItem) loadTopics;
+  final Future<void> Function(ChatItem, int topicId, String clientMsgId) send;
+
+  @override
+  State<_ForwardMessageDialog> createState() => _ForwardMessageDialogState();
+}
+
+class _ForwardMessageDialogState extends State<_ForwardMessageDialog> {
+  final _query = TextEditingController();
+  final _attempts = <(String, int), String>{};
+  ChatItem? _forum;
+  List<TopicItem> _topics = const [];
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
+
+  Future<void> _chooseChat(ChatItem chat) async {
+    if (_busy) return;
+    if (!chat.isForum) {
+      await _forward(chat, 0);
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final topics = await widget.loadTopics(chat);
+      if (!mounted) return;
+      final role = chat.myRole.toLowerCase();
+      final canPostToClosed = role == 'admin' || role == 'moderator';
+      _query.clear();
+      setState(() {
+        _forum = chat;
+        _topics = topics
+            .where((topic) => !topic.isClosed || canPostToClosed)
+            .toList();
+      });
+    } catch (_) {
+      if (mounted) setState(() => _error = 'Не удалось загрузить темы');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _forward(ChatItem chat, int topicId,
+      {String? topicTitle}) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final id = _attempts.putIfAbsent(
+      (chat.id, topicId),
+      () =>
+          'fwd_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(1 << 32)}',
+    );
+    try {
+      await widget.send(chat, topicId, id);
+      if (mounted) {
+        Navigator.of(context).pop(topicTitle ?? widget.titleOf(chat));
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = 'Не удалось переслать. Попробуйте ещё раз.');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final query = _query.text.trim().toLowerCase();
+    final forum = _forum;
+    final rows = forum == null
+        ? [
+            for (final chat in widget.chats)
+              if (widget.titleOf(chat).toLowerCase().contains(query) ||
+                  chat.peerUserId.toLowerCase().contains(query))
+                ListTile(
+                  title: Text(widget.titleOf(chat)),
+                  trailing:
+                      chat.isForum ? const Icon(Icons.chevron_right) : null,
+                  onTap: _busy ? null : () => _chooseChat(chat),
+                ),
+          ]
+        : [
+            for (final topic in _topics)
+              if (topic.title.toLowerCase().contains(query))
+                ListTile(
+                  title: Text(topic.title),
+                  onTap: _busy
+                      ? null
+                      : () =>
+                          _forward(forum, topic.id, topicTitle: topic.title),
+                ),
+          ];
+    return PopScope(
+      canPop: !_busy,
+      child: AlertDialog(
+        title: Text(forum == null
+            ? 'Переслать сообщение'
+            : 'Тема в «${widget.titleOf(forum)}»'),
+        content: SizedBox(
+          width: 416,
+          height: 320,
+          child: Column(
+            children: [
+              TextField(
+                controller: _query,
+                autofocus: MediaQuery.sizeOf(context).width >= 720,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  prefixIcon: const Icon(Icons.search),
+                  hintText: forum == null ? 'Поиск диалога…' : 'Поиск темы…',
+                  suffixIcon: query.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'Очистить поиск',
+                          onPressed: () => setState(_query.clear),
+                          icon: const Icon(Icons.close),
+                        ),
+                ),
+              ),
+              if (_busy) const LinearProgressIndicator(),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      _error!,
+                      style:
+                          TextStyle(color: Theme.of(context).colorScheme.error),
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: rows.isEmpty
+                    ? Center(
+                        child: Text(query.isNotEmpty
+                            ? 'Ничего не найдено'
+                            : forum == null
+                                ? 'Нет доступных диалогов'
+                                : 'Нет доступных тем'))
+                    : ListView(children: rows),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          if (forum != null)
+            TextButton(
+              onPressed: _busy
+                  ? null
+                  : () {
+                      _query.clear();
+                      setState(() {
+                        _forum = null;
+                        _error = null;
+                      });
+                    },
+              child: const Text('К диалогам'),
+            ),
+          TextButton(
+            onPressed: _busy ? null : () => Navigator.of(context).pop(),
+            child: const Text('Отмена'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ChatSearchSection extends StatelessWidget {
+  const _ChatSearchSection({required this.title});
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Semantics(
+        header: true,
+        child: Text(title, style: Theme.of(context).textTheme.labelLarge),
+      ),
+    );
+  }
+}
+
+class _ChatContactTile extends StatelessWidget {
+  const _ChatContactTile({
+    super.key,
+    required this.contact,
+    required this.onTap,
+    this.opening = false,
+  });
+
+  final ChatContact contact;
+  final VoidCallback? onTap;
+  final bool opening;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final name = _chatContactName(contact);
+    final presence = ChatService.instance.getPresence(contact.username);
+    final subtitle = [
+      if (contact.username.isNotEmpty) '@${contact.username}',
+      presence.statusLabel
+    ].join(' · ');
+
+    return ListTile(
+      leading: CircleAvatar(
+        backgroundColor: colors.primaryContainer,
+        foregroundColor: colors.onPrimaryContainer,
+        child: Text(name.characters.first.toUpperCase()),
+      ),
+      title: Text(name, maxLines: 2, overflow: TextOverflow.ellipsis),
+      subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: opening
+          ? const SizedBox.square(
+              dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
+          : const Icon(Icons.chevron_right),
+      onTap: onTap,
+    );
+  }
+}
+
 class _NewChatSheet extends StatefulWidget {
   final ApiClient api;
-  final ValueChanged<ChatItem> onChatSelected;
+  final Future<ChatItem> Function(ChatContact) openContact;
+  final bool autofocusSearch;
 
   const _NewChatSheet({
     required this.api,
-    required this.onChatSelected,
+    required this.openContact,
+    required this.autofocusSearch,
   });
 
   @override
   State<_NewChatSheet> createState() => _NewChatSheetState();
 }
 
-class _NewChatSheetState extends State<_NewChatSheet> with SingleTickerProviderStateMixin {
+class _NewChatSheetState extends State<_NewChatSheet>
+    with SingleTickerProviderStateMixin {
   late final TabController _tabController;
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _groupTitleController = TextEditingController();
   final TextEditingController _groupDescController = TextEditingController();
   bool _isForum = false;
-  bool _isLoading = false;
-  String _searchQuery = '';
+  bool _submitting = false;
+  String? _openingContact;
+  String? _error;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
-    ChatService.instance.loadContacts(widget.api);
   }
 
   @override
@@ -2901,36 +3376,58 @@ class _NewChatSheetState extends State<_NewChatSheet> with SingleTickerProviderS
     super.dispose();
   }
 
+  Future<void> _submit(Future<ChatItem> Function() open,
+      {String? contact}) async {
+    if (_submitting) return;
+    setState(() {
+      _submitting = true;
+      _openingContact = contact;
+      _error = null;
+    });
+    try {
+      final chat = await open();
+      if (mounted) Navigator.of(context).pop(chat);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = 'Не удалось открыть чат. Попробуйте ещё раз.');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _openingContact = null;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final contacts = ChatService.instance.contacts.where((c) {
-      if (_searchQuery.isEmpty) return true;
-      final q = _searchQuery.toLowerCase();
-      return c.username.toLowerCase().contains(q) ||
-          c.displayName.toLowerCase().contains(q) ||
-          c.title.toLowerCase().contains(q);
-    }).toList();
-
     return Padding(
       padding: EdgeInsets.only(
-        bottom: MediaQuery.of(context).viewInsets.bottom,
+        bottom: widget.autofocusSearch
+            ? 0
+            : MediaQuery.viewInsetsOf(context).bottom,
       ),
       child: SizedBox(
         height: 520,
         child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
               child: Row(
                 children: [
-                  const Text(
-                    'Новый диалог или канал',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                  const Expanded(
+                    child: Text(
+                      'Новый диалог или группа',
+                      style:
+                          TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                    ),
                   ),
-                  const Spacer(),
                   IconButton(
                     icon: const Icon(Icons.close),
+                    tooltip: 'Закрыть новый чат',
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                 ],
@@ -2940,184 +3437,151 @@ class _NewChatSheetState extends State<_NewChatSheet> with SingleTickerProviderS
               controller: _tabController,
               tabs: const [
                 Tab(icon: Icon(Icons.people_outline), text: 'Сотрудники'),
-                Tab(icon: Icon(Icons.group_add_outlined), text: 'Группа / Форум'),
+                Tab(
+                    icon: Icon(Icons.group_add_outlined),
+                    text: 'Группа / форум'),
               ],
             ),
             Expanded(
               child: TabBarView(
                 controller: _tabController,
                 children: [
-                  // Вкладка 1: Список сотрудников компании
-                  Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: TextField(
-                          controller: _searchController,
-                          decoration: InputDecoration(
-                            prefixIcon: const Icon(Icons.search),
-                            hintText: 'Поиск по имени или логину...',
-                            isDense: true,
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  AnimatedBuilder(
+                    animation: ChatService.instance,
+                    builder: (context, _) {
+                      final terms = _chatSearchTerms(_searchController.text);
+                      final contacts = ChatService.instance.contacts
+                          .where((c) =>
+                              c.username.isNotEmpty &&
+                              _matchesChatSearch(
+                                  terms, [c.username, c.displayName, c.title]))
+                          .toList();
+                      return Column(
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: TextField(
+                              key: const ValueKey('new-chat-contact-search'),
+                              controller: _searchController,
+                              autofocus: widget.autofocusSearch,
+                              textInputAction: TextInputAction.search,
+                              decoration: InputDecoration(
+                                prefixIcon: const Icon(Icons.search),
+                                hintText: 'Имя или логин',
+                                suffixIcon: _searchController.text.isEmpty
+                                    ? null
+                                    : IconButton(
+                                        icon: const Icon(Icons.clear, size: 18),
+                                        tooltip: 'Очистить поиск сотрудников',
+                                        onPressed: () =>
+                                            setState(_searchController.clear),
+                                      ),
+                                isDense: true,
+                                border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(12)),
+                              ),
+                              onChanged: (_) => setState(() {}),
+                              onSubmitted: (_) {
+                                if (contacts.length != 1) return;
+                                final contact = contacts.single;
+                                _submit(() => widget.openContact(contact),
+                                    contact: contact.username);
+                              },
+                            ),
                           ),
-                          onChanged: (v) => setState(() => _searchQuery = v),
+                          Expanded(
+                            child: contacts.isEmpty
+                                ? const Center(
+                                    child: Text('Сотрудники не найдены'))
+                                : ListView.separated(
+                                    itemCount: contacts.length,
+                                    separatorBuilder: (_, __) =>
+                                        const Divider(height: 1),
+                                    itemBuilder: (context, i) {
+                                      final contact = contacts[i];
+                                      return _ChatContactTile(
+                                        contact: contact,
+                                        opening:
+                                            _openingContact == contact.username,
+                                        onTap: _submitting
+                                            ? null
+                                            : () => _submit(
+                                                  () => widget
+                                                      .openContact(contact),
+                                                  contact: contact.username,
+                                                ),
+                                      );
+                                    },
+                                  ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                  ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: [
+                      TextField(
+                        controller: _groupTitleController,
+                        decoration: InputDecoration(
+                          labelText: 'Название',
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12)),
                         ),
                       ),
-                      Expanded(
-                        child: contacts.isEmpty
-                            ? Center(
-                                child: Text(
-                                  'Сотрудники не найдены',
-                                  style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
-                                ),
-                              )
-                            : ListView.separated(
-                                itemCount: contacts.length,
-                                separatorBuilder: (_, __) => const Divider(height: 1),
-                                itemBuilder: (ctx, i) {
-                                  final c = contacts[i];
-                                  final letter = c.displayName.isNotEmpty
-                                      ? c.displayName[0].toUpperCase()
-                                      : c.username[0].toUpperCase();
-
-                                  final p = ChatService.instance.getPresence(c.username);
-                                  return ListTile(
-                                    leading: Stack(
-                                      clipBehavior: Clip.none,
-                                      children: [
-                                        CircleAvatar(
-                                          backgroundColor: theme.colorScheme.primaryContainer,
-                                          foregroundColor: theme.colorScheme.onPrimaryContainer,
-                                          child: Text(letter),
-                                        ),
-                                        Positioned(
-                                          right: -1,
-                                          bottom: -1,
-                                          child: Container(
-                                            width: 10,
-                                            height: 10,
-                                            decoration: BoxDecoration(
-                                              color: p.statusColor,
-                                              shape: BoxShape.circle,
-                                              border: Border.all(
-                                                color: theme.colorScheme.surface,
-                                                width: 1.5,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    title: Row(
-                                      children: [
-                                        Expanded(
-                                          child: Text(
-                                            c.displayName.isNotEmpty ? c.displayName : c.username,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(fontWeight: FontWeight.w600),
-                                          ),
-                                        ),
-                                        Text(
-                                          p.statusLabel,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: p.statusColor,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    subtitle: Text(
-                                      p.statusText.isNotEmpty
-                                          ? '${p.statusText} · ${c.title.isNotEmpty ? c.title : (c.email.isNotEmpty ? c.email : '@${c.username}')}'
-                                          : (c.title.isNotEmpty ? c.title : (c.email.isNotEmpty ? c.email : '@${c.username}')),
-                                      style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    trailing: const Icon(Icons.chevron_right),
-                                    onTap: () async {
-                                      setState(() => _isLoading = true);
-                                      try {
-                                        final chat = await ChatService.instance.createDirectChat(
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: _groupDescController,
+                        maxLines: 2,
+                        decoration: InputDecoration(
+                          labelText: 'Описание (опционально)',
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12)),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Форум с темами'),
+                        value: _isForum,
+                        onChanged: (v) => setState(() => _isForum = v),
+                      ),
+                      const SizedBox(height: 14),
+                      FilledButton(
+                        onPressed: _submitting
+                            ? null
+                            : () {
+                                final title = _groupTitleController.text.trim();
+                                if (title.isEmpty) {
+                                  setState(() => _error = 'Укажите название.');
+                                  return;
+                                }
+                                _submit(
+                                    () => ChatService.instance.createGroupChat(
                                           widget.api,
-                                          c.username,
-                                          targetName: c.displayName,
-                                        );
-                                        widget.onChatSelected(chat);
-                                      } finally {
-                                        if (mounted) setState(() => _isLoading = false);
-                                      }
-                                    },
-                                  );
-                                },
-                              ),
+                                          title: title,
+                                          description:
+                                              _groupDescController.text.trim(),
+                                          isForum: _isForum,
+                                        ));
+                              },
+                        child:
+                            Text(_isForum ? 'Создать форум' : 'Создать группу'),
                       ),
                     ],
-                  ),
-
-                  // Вкладка 2: Создать группу или форум
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        TextField(
-                          controller: _groupTitleController,
-                          decoration: InputDecoration(
-                            labelText: 'Название группы или канала *',
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        TextField(
-                          controller: _groupDescController,
-                          maxLines: 2,
-                          decoration: InputDecoration(
-                            labelText: 'Описание (опционально)',
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: const Text('🏛️ Форум с темами'),
-                          subtitle: const Text('Позволяет создавать отдельные топики (как в Telegram)'),
-                          value: _isForum,
-                          onChanged: (v) => setState(() => _isForum = v),
-                        ),
-                        const Spacer(),
-                        FilledButton(
-                          onPressed: _isLoading
-                              ? null
-                              : () async {
-                                  final title = _groupTitleController.text.trim();
-                                  if (title.isEmpty) return;
-
-                                  setState(() => _isLoading = true);
-                                  try {
-                                    final chat = await ChatService.instance.createGroupChat(
-                                      widget.api,
-                                      title: title,
-                                      description: _groupDescController.text.trim(),
-                                      isForum: _isForum,
-                                    );
-                                    widget.onChatSelected(chat);
-                                  } finally {
-                                    if (mounted) setState(() => _isLoading = false);
-                                  }
-                                },
-                          child: _isLoading
-                              ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                              : const Text('Создать канал'),
-                        ),
-                      ],
-                    ),
                   ),
                 ],
               ),
             ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(_error!,
+                      style: TextStyle(color: theme.colorScheme.error)),
+                ),
+              ),
           ],
         ),
       ),
