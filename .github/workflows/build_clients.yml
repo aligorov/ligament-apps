@@ -209,9 +209,15 @@ jobs:
           cp macos/link_worker/Info.plist "$helper_dir/Info.plist"
           install -m 755 build/macos-link-worker "$helper_dir/MacOS/link-worker-darwin"
           for executable in "$macos_dir/link-agent" "$macos_dir/link-worker-darwin" "$helper_dir/MacOS/link-worker-darwin"; do
-            echo "$executable: $(lipo "$executable" -archs)"
-            lipo -verify_arch x86_64 "$executable"
-            lipo -verify_arch arm64 "$executable"
+            architectures=$(lipo "$executable" -archs)
+            echo "$executable: $architectures"
+            case "$architectures" in
+              'x86_64 arm64'|'arm64 x86_64') ;;
+              *)
+                echo "::error::Expected x86_64 and arm64 in $executable, found $architectures"
+                exit 1
+                ;;
+            esac
             codesign --force --sign - "$executable"
           done
           # Flutter signs the app before Link's agent and LaunchAgent files are
@@ -480,13 +486,29 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Check release source
+        id: source
+        shell: bash
+        run: |
+          git show-ref --verify --quiet refs/remotes/origin/main
+          if git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Tag points to a revision outside main. Download the packages from this run.'
+          fi
 
       - name: Download all build artifacts
+        if: steps.source.outputs.publish == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
       - name: Organize release assets and compute checksums
+        if: steps.source.outputs.publish == 'true'
         run: |
           mkdir -p release_assets
           find artifacts -type f \( -name "*.msi" -o -name "*.apk" -o -name "*.dmg" -o -name "Ligament-2FA.ipa" -o -name "*.zip" -o -name "*.deb" -o -name "*.rpm" -o -name "*.tar.gz" \) -exec cp {} release_assets/ \;
@@ -495,6 +517,7 @@ jobs:
           ls -la
 
       - name: Create Release and Upload Assets
+        if: steps.source.outputs.publish == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: release_assets/*
