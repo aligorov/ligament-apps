@@ -5,17 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 )
 
 func TestRDSSupervisor_Lifecycle(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "rds_super_test_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tempDir)
+	tempDir := filepath.Join(t.TempDir(), "Ligament", "spool")
 
 	var sentMessagesMu sync.Mutex
 	var sentMessages []map[string]any

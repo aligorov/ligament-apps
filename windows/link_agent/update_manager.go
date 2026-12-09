@@ -19,13 +19,14 @@ import (
 
 // UpdateManager координирует предзагрузку и установку релизных пакетов ПК.
 type UpdateManager struct {
-	mu           sync.Mutex
-	cacheDir     string
-	status       string
-	version      string
-	progress     int
-	lastErr      string
-	stagedHashes map[string]string
+	mu              sync.Mutex
+	cacheDir        string
+	status          string
+	version         string
+	progress        int
+	lastErr         string
+	stagedHashes    map[string]string
+	launchInstaller func(string, int) error
 }
 
 func NewUpdateManager(cacheDir string) *UpdateManager {
@@ -34,9 +35,10 @@ func NewUpdateManager(cacheDir string) *UpdateManager {
 	}
 	_ = ensureSecureUpdateDir(cacheDir)
 	return &UpdateManager{
-		cacheDir:     cacheDir,
-		status:       "idle",
-		stagedHashes: make(map[string]string),
+		cacheDir:        cacheDir,
+		status:          "idle",
+		stagedHashes:    make(map[string]string),
+		launchInstaller: executeInstallerDetached,
 	}
 }
 
@@ -257,7 +259,7 @@ func (m *UpdateManager) ApplyUpdate(ctx context.Context, rawServerURL, rawDownlo
 		startupDelaySec = deadlineSec
 	}
 
-	return executeInstallerDetached(targetPath, startupDelaySec)
+	return m.launchInstaller(targetPath, startupDelaySec)
 }
 
 func (m *UpdateManager) notify(send func(any) error, status, version string, progress int, errStr string) {

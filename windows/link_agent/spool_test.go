@@ -1,16 +1,12 @@
 package linkagent
 
 import (
-	"os"
+	"path/filepath"
 	"testing"
 )
 
 func TestDiskSpooler_Lifecycle(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "spool_test_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tempDir)
+	tempDir := filepath.Join(t.TempDir(), "Ligament", "spool")
 
 	spooler, err := NewDiskSpooler(tempDir, 10*1024*1024)
 	if err != nil {
@@ -66,11 +62,7 @@ func TestDiskSpooler_Lifecycle(t *testing.T) {
 }
 
 func TestDiskSpooler_QuotaEnforcement(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "spool_quota_test_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tempDir)
+	tempDir := filepath.Join(t.TempDir(), "Ligament", "spool")
 
 	// One chunk fits, two exceed the quota.
 	spooler, err := NewDiskSpooler(tempDir, 1000)

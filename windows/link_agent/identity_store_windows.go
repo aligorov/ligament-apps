@@ -14,20 +14,17 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
-	commonAppDataCSIDL     = 0x23
-	fileAttributeDirectory = 0x10
-	fileAttributeReparse   = 0x400
-	protectedDACLInfo      = 0x80000000
-	ownerSecurityInfo      = 0x1
-	daclSecurityInfo       = 0x4
-	securityFileObject     = 1
-	moveFileReplace        = 0x1
-	moveFileWriteThrough   = 0x8
-	identityStoreMaxBytes  = 128 * 1024
-	identityStoreSDDL      = "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	commonAppDataCSIDL    = 0x23
+	fileAttributeReparse  = 0x400
+	moveFileReplace       = 0x1
+	moveFileWriteThrough  = 0x8
+	identityStoreMaxBytes = 128 * 1024
+	identityStoreDACL     = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 )
 
 type persistedIdentity struct {
@@ -39,25 +36,12 @@ type persistedIdentity struct {
 	ServerTimeOffset int64  `json:"server_time_offset_ns"`
 }
 
-type storeSecurityAttributes struct {
-	Length             uint32
-	SecurityDescriptor uintptr
-	InheritHandle      int32
-}
-
 var (
-	storeShell32                   = syscall.NewLazyDLL("shell32.dll")
-	storeSHGetFolderPath           = storeShell32.NewProc("SHGetFolderPathW")
-	storeAdvapi32                   = syscall.NewLazyDLL("advapi32.dll")
-	storeConvertSDDL                = storeAdvapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
-	storeGetSecurityDescriptorDACL  = storeAdvapi32.NewProc("GetSecurityDescriptorDacl")
-	storeGetSecurityDescriptorOwner = storeAdvapi32.NewProc("GetSecurityDescriptorOwner")
-	storeSetNamedSecurityInfo       = storeAdvapi32.NewProc("SetNamedSecurityInfoW")
-	storeKernel32                  = syscall.NewLazyDLL("kernel32.dll")
-	storeCreateDirectory           = storeKernel32.NewProc("CreateDirectoryW")
-	storeGetFileAttributes         = storeKernel32.NewProc("GetFileAttributesW")
-	storeMoveFileEx                = storeKernel32.NewProc("MoveFileExW")
-	storeLocalFree                 = storeKernel32.NewProc("LocalFree")
+	storeShell32           = syscall.NewLazyDLL("shell32.dll")
+	storeSHGetFolderPath   = storeShell32.NewProc("SHGetFolderPathW")
+	storeKernel32          = syscall.NewLazyDLL("kernel32.dll")
+	storeGetFileAttributes = storeKernel32.NewProc("GetFileAttributesW")
+	storeMoveFileEx        = storeKernel32.NewProc("MoveFileExW")
 )
 
 // DefaultIdentityStorePath returns a path under the Windows Common AppData
@@ -240,71 +224,62 @@ func loadIdentityAt(path string) (*Identity, error) {
 }
 
 func ensureProtectedDirectory(directory string) error {
-	sddl, err := syscall.UTF16PtrFromString(identityStoreSDDL)
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return err
+		return fmt.Errorf("link agent: read process identity: %w", err)
 	}
-	var descriptor uintptr
-	r1, _, callErr := storeConvertSDDL.Call(uintptr(unsafe.Pointer(sddl)), 1, uintptr(unsafe.Pointer(&descriptor)), 0)
-	if r1 == 0 {
-		return fmt.Errorf("link agent: create identity directory ACL: %w", callErr)
+	sddl := identityStoreDACL
+	isSystem := user.User.Sid.IsWellKnown(windows.WinLocalSystemSid)
+	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	var owner *windows.SID
+	if isSystem {
+		sddl = "O:SYG:SY" + sddl
+		info |= windows.OWNER_SECURITY_INFORMATION
+		owner = user.User.Sid
 	}
-	defer storeLocalFree.Call(descriptor)
-	security := storeSecurityAttributes{Length: uint32(unsafe.Sizeof(storeSecurityAttributes{})), SecurityDescriptor: descriptor}
-	parent := filepath.Dir(directory)
-	if err := createProtectedDirectory(parent, &security); err != nil {
-		return err
+	descriptor, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return fmt.Errorf("link agent: parse protected directory ACL: %w", err)
 	}
-	if err := createProtectedDirectory(directory, &security); err != nil {
-		return err
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		return fmt.Errorf("link agent: read protected directory ACL: %w", err)
 	}
-	var present, defaulted int32
-	var dacl uintptr
-	r1, _, callErr = storeGetSecurityDescriptorDACL.Call(descriptor, uintptr(unsafe.Pointer(&present)), uintptr(unsafe.Pointer(&dacl)), uintptr(unsafe.Pointer(&defaulted)))
-	if r1 == 0 || present == 0 || dacl == 0 {
-		return fmt.Errorf("link agent: read identity directory ACL: %w", callErr)
-	}
-	var ownerSID uintptr
-	var ownerDefaulted int32
-	_, _, _ = storeGetSecurityDescriptorOwner.Call(descriptor, uintptr(unsafe.Pointer(&ownerSID)), uintptr(unsafe.Pointer(&ownerDefaulted)))
-
-	secFlags := uintptr(daclSecurityInfo | protectedDACLInfo)
-	if ownerSID != 0 {
-		secFlags |= ownerSecurityInfo
-	}
-	for _, targetDir := range []string{parent, directory} {
-		name, err := syscall.UTF16PtrFromString(targetDir)
+	security := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: descriptor}
+	for _, path := range []string{filepath.Dir(directory), directory} {
+		name, err := windows.UTF16PtrFromString(path)
 		if err != nil {
 			return err
 		}
-		r1, _, _ = storeSetNamedSecurityInfo.Call(uintptr(unsafe.Pointer(name)), securityFileObject,
-			secFlags, ownerSID, 0, dacl, 0)
-		if r1 != 0 {
-			r2, _, _ := storeSetNamedSecurityInfo.Call(uintptr(unsafe.Pointer(name)), securityFileObject,
-				daclSecurityInfo|protectedDACLInfo, 0, 0, dacl, 0)
-			if r2 != 0 {
-				return fmt.Errorf("link agent: secure protected directory %s failed: %w", targetDir, syscall.Errno(r2))
+		err = windows.CreateDirectory(name, &security)
+		existing := errors.Is(err, windows.ERROR_ALREADY_EXISTS)
+		if err != nil && !existing {
+			return fmt.Errorf("link agent: create protected directory %s: %w", path, err)
+		}
+		attributes, err := windows.GetFileAttributes(name)
+		if err != nil {
+			return fmt.Errorf("link agent: inspect protected directory %s: %w", path, err)
+		}
+		if attributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return fmt.Errorf("link agent: %s is not a plain directory", path)
+		}
+		if existing && !isSystem {
+			// A protected DACL still permits the owner to rewrite it.
+			current, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+			if err != nil {
+				return fmt.Errorf("link agent: inspect owner of %s: %w", path, err)
+			}
+			currentOwner, _, err := current.Owner()
+			if err != nil {
+				return fmt.Errorf("link agent: read owner of %s: %w", path, err)
+			}
+			if currentOwner == nil || (!currentOwner.Equals(user.User.Sid) && !currentOwner.IsWellKnown(windows.WinLocalSystemSid) && !currentOwner.IsWellKnown(windows.WinBuiltinAdministratorsSid)) {
+				return fmt.Errorf("link agent: untrusted owner of protected directory %s", path)
 			}
 		}
-	}
-	return nil
-}
-
-func createProtectedDirectory(path string, security *storeSecurityAttributes) error {
-	name, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
-	r1, _, callErr := storeCreateDirectory.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(security)))
-	if r1 == 0 && !errors.Is(callErr, syscall.ERROR_ALREADY_EXISTS) {
-		return fmt.Errorf("link agent: create protected directory: %w", callErr)
-	}
-	attributes, _, attrErr := storeGetFileAttributes.Call(uintptr(unsafe.Pointer(name)))
-	if uint32(attributes) == 0xFFFFFFFF {
-		return fmt.Errorf("link agent: inspect identity directory: %w", attrErr)
-	}
-	if uint32(attributes)&fileAttributeDirectory == 0 || uint32(attributes)&fileAttributeReparse != 0 {
-		return errors.New("link agent: identity directory is not a plain directory")
+		if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil); err != nil {
+			return fmt.Errorf("link agent: secure protected directory %s: %w", path, err)
+		}
 	}
 	return nil
 }

@@ -72,11 +72,7 @@ func TestRecorderClient_DirectFlush(t *testing.T) {
 }
 
 func TestRecorderClient_SpoolFallbackAndDrain(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "rec_spool_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tempDir)
+	tempDir := filepath.Join(t.TempDir(), "Ligament", "spool")
 
 	spooler, err := NewDiskSpooler(tempDir, 10*1024*1024)
 	if err != nil {
@@ -172,7 +168,7 @@ func TestRecorderClientKeepsUnconfirmedBatchOnDisk(t *testing.T) {
 		{"malformed", `invalid response`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := filepath.Join(t.TempDir(), "Ligament", "spool")
 			spooler, err := NewDiskSpooler(dir, 1024*1024)
 			if err != nil {
 				t.Fatal(err)
@@ -363,7 +359,7 @@ func TestRDSSupervisorRetriesBeforeReportingCompletedLogoff(t *testing.T) {
 	}))
 	defer server.Close()
 	var ended bool
-	supervisor, err := NewRDSSupervisor(t.TempDir(), func(event any) error {
+	supervisor, err := NewRDSSupervisor(filepath.Join(t.TempDir(), "Ligament", "spool"), func(event any) error {
 		ended = true
 		if data, ok := event.(map[string]any); !ok ||
 			data["type"] != "rdp_session_end" || data["recording_confirmed"] != true || !completed.Load() {
