@@ -29,6 +29,17 @@ jobs:
           go-version-file: windows/link_agent/go.mod
           cache-dependency-path: windows/link_agent/go.sum
 
+      - name: Ensure unzip is available for Flutter
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip --version=6.0.0.20250209 --yes --no-progress
+            chocolatey_bin="$(cygpath -u "${ChocolateyInstall:?}/bin")"
+            export PATH="$chocolatey_bin:$PATH"
+            cygpath -w "$chocolatey_bin" >> "$GITHUB_PATH"
+          fi
+          unzip -v | sed -n '1p'
+
       - name: Set up Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
