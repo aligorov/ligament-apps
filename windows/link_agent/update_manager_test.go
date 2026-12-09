@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -61,6 +62,16 @@ func TestUpdateManager_StageAndApply(t *testing.T) {
 	if _, err := os.Stat(expectedFile); err != nil {
 		t.Errorf("expected staged file at %s, got err: %v", expectedFile, err)
 	}
+	restarted := NewUpdateManager(tempDir)
+	if err := restarted.ApplyUpdate(ctx, srv.URL, "/package.msi", "1.2.0", 1, send); err == nil {
+		t.Fatal("restart allowed applying a cached package without a checksum")
+	}
+	if runtime.GOOS != "windows" {
+		// On Windows the launch path would invoke msiexec with a test-only package.
+		if err := restarted.ApplyUpdate(ctx, srv.URL, "/package.msi", "1.2.0", 1, send, payloadSHA); err != nil || lastStatus != "applying" {
+			t.Fatalf("restarted manager did not verify the cache from update_apply: %v, status=%q", err, lastStatus)
+		}
+	}
 
 	// 2. Stage with invalid SHA
 	err = mgr.StageUpdate(ctx, srv.URL, "/package.msi", "1.2.1", "badhash", send)
@@ -78,5 +89,21 @@ func TestUpdateManager_StageAndApply(t *testing.T) {
 	}
 	if lastStatus != "applying" {
 		t.Errorf("expected status applying, got %s", lastStatus)
+	}
+
+	// 4. Reject empty SHA-256 on StageUpdate / unstaged ApplyUpdate
+	if err := mgr.StageUpdate(ctx, srv.URL, "/package.msi", "1.2.2", "", send); err == nil {
+		t.Fatalf("expected error on empty SHA256 in StageUpdate")
+	}
+	if err := mgr.ApplyUpdate(ctx, srv.URL, "/package.msi", "1.2.3", 1, send); err == nil {
+		t.Fatalf("expected error on unstaged ApplyUpdate without SHA256")
+	}
+
+	// 5. Reject path traversal / command injection characters in version and non-HTTPS remote URLs
+	if err := mgr.StageUpdate(ctx, srv.URL, "/package.msi", "../evil", payloadSHA, send); err == nil {
+		t.Fatalf("expected error on path traversal version")
+	}
+	if err := mgr.StageUpdate(ctx, "http://updates.evil.example.com", "/package.msi", "1.2.4", payloadSHA, send); err == nil {
+		t.Fatalf("expected error on non-HTTPS remote URL")
 	}
 }

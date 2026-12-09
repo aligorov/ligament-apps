@@ -16,6 +16,7 @@ var (
 	workerLogMu sync.RWMutex
 	workerLogFn = func(format string, args ...any) {}
 
+	hostOpsMu           sync.RWMutex
 	lockWTSSessionFn    = LockWTSSession
 	logoffWTSSessionFn  = LogoffWTSSession
 	applyHostPolicyFn   = ApplyHostPolicy
@@ -127,6 +128,22 @@ func (s *workerSession) markTerminated() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.terminateRequested = true
+}
+
+func (s *workerSession) setProcess(p SessionWorkerProcess) {
+	s.mu.Lock()
+	s.process = p
+	s.mu.Unlock()
+}
+
+func (s *workerSession) closeProcess() {
+	s.mu.Lock()
+	p := s.process
+	s.process = nil
+	s.mu.Unlock()
+	if p != nil {
+		_ = p.Close()
+	}
 }
 
 func (s *workerSession) isTerminated() bool {
@@ -267,6 +284,7 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 		var cmd struct {
 			Version     string `json:"version"`
 			DownloadURL string `json:"download_url"`
+			SHA256      string `json:"sha256"`
 			DeadlineSec int    `json:"deadline_sec"`
 		}
 		_ = json.Unmarshal(envelope.Payload, &cmd)
@@ -277,7 +295,7 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 		srvURL := b.serverURL
 		b.mu.Unlock()
 		go func() {
-			_ = b.updater.ApplyUpdate(context.Background(), srvURL, cmd.DownloadURL, cmd.Version, cmd.DeadlineSec, send)
+			_ = b.updater.ApplyUpdate(context.Background(), srvURL, cmd.DownloadURL, cmd.Version, cmd.DeadlineSec, send, cmd.SHA256)
 		}()
 		return nil
 	case "rdp_session_start_ack":
@@ -309,8 +327,12 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 			_ = json.Unmarshal(message, &cmd)
 		}
 		workerLog("[HOST LOCK] Lock requested: command_id=%s user=%s reason=%s", cmd.CommandID, cmd.Username, cmd.Reason)
+		hostOpsMu.RLock()
+		enumFn := enumerateSessionsFn
+		lockFn := lockWTSSessionFn
+		hostOpsMu.RUnlock()
 		go func() {
-			sessions, err := enumerateSessionsFn()
+			sessions, err := enumFn()
 			if err != nil {
 				workerLog("[HOST LOCK] Enumerate sessions failed: %v", err)
 				return
@@ -325,7 +347,7 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 				} else if !s.IsConsole && !s.IsActive {
 					continue
 				}
-				if err := lockWTSSessionFn(s); err != nil {
+				if err := lockFn(s); err != nil {
 					workerLog("[HOST LOCK] Failed to lock session %d (%s): %v", s.SessionID, s.Username, err)
 				} else {
 					workerLog("[HOST LOCK] Successfully locked session %d (%s)", s.SessionID, s.Username)
@@ -349,16 +371,20 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 			sessID = cmd.TargetSessionID
 		}
 		workerLog("[HOST LOGOFF] Logoff requested: command_id=%s wts_session_id=%d user=%s", cmd.CommandID, sessID, cmd.Username)
+		hostOpsMu.RLock()
+		enumLogoffFn := enumerateSessionsFn
+		logoffFn := logoffWTSSessionFn
+		hostOpsMu.RUnlock()
 		go func() {
 			if sessID > 0 {
-				if err := logoffWTSSessionFn(sessID, false); err != nil {
+				if err := logoffFn(sessID, false); err != nil {
 					workerLog("[HOST LOGOFF] Logoff session %d failed: %v", sessID, err)
 				} else {
 					workerLog("[HOST LOGOFF] Successfully logged off session %d", sessID)
 				}
 				return
 			}
-			sessions, err := enumerateSessionsFn()
+			sessions, err := enumLogoffFn()
 			if err != nil {
 				workerLog("[HOST LOGOFF] Enumerate sessions failed: %v", err)
 				return
@@ -373,7 +399,7 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 				} else if !s.IsConsole && !s.IsActive {
 					continue
 				}
-				if err := logoffWTSSessionFn(s.SessionID, false); err != nil {
+				if err := logoffFn(s.SessionID, false); err != nil {
 					workerLog("[HOST LOGOFF] Logoff session %d (%s) failed: %v", s.SessionID, s.Username, err)
 				} else {
 					workerLog("[HOST LOGOFF] Successfully logged off session %d (%s)", s.SessionID, s.Username)
@@ -388,11 +414,15 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 			_ = json.Unmarshal(message, &cmd)
 		}
 		workerLog("[HOST POLICY] Apply policy requested: command_id=%s", cmd.CommandID)
-		if err := applyHostPolicyFn(cmd); err != nil {
+		hostOpsMu.RLock()
+		applyFn := applyHostPolicyFn
+		readFn := readHostPolicyFn
+		hostOpsMu.RUnlock()
+		if err := applyFn(cmd); err != nil {
 			workerLog("[HOST POLICY] Apply policy error: %v", err)
 			return err
 		}
-		currentStatus := readHostPolicyFn()
+		currentStatus := readFn()
 		if send != nil {
 			_ = send(map[string]any{
 				"type":          "policy_status",
@@ -484,7 +514,7 @@ func (b *SessionWorkerBroker) run(ctx context.Context, offer SessionOffer, frame
 			_ = process.Close()
 			return
 		}
-		session.process = process
+		session.setProcess(process)
 		b.mu.Unlock()
 
 		workerLog("[LINK HOST] Active worker attached to session %s (restart count: %d)", offer.SessionID, restarts)
@@ -637,9 +667,7 @@ func (b *SessionWorkerBroker) stop(sessionID string) {
 	}
 	session.markTerminated()
 	session.cancel()
-	if session.process != nil {
-		_ = session.process.Close()
-	}
+	session.closeProcess()
 }
 
 func (b *SessionWorkerBroker) remove(sessionID string, expected *workerSession) {
@@ -660,9 +688,7 @@ func (b *SessionWorkerBroker) stopProcess(session *workerSession) {
 	}
 	session.markTerminated()
 	session.cancel()
-	if session.process != nil {
-		_ = session.process.Close()
-	}
+	session.closeProcess()
 }
 
 func sendRejectedAnswer(send func(any) error, sessionID, reason string) error {

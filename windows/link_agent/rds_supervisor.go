@@ -68,6 +68,26 @@ func (s *RDSSupervisor) logf(format string, args ...any) {
 	}
 }
 
+func (s *RDSSupervisor) finishRecording(ctx context.Context, sess *activeRDSSession, reason string) bool {
+	if sess.recorder == nil {
+		return true
+	}
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err := sess.recorder.Complete(ctx, "completed", reason)
+		if err == nil {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			s.logf("[RDS] recording completion unconfirmed: session=%s error=%v", sess.coreSessionID, err)
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
 // HandleSessionLogon is invoked when a user logs on (WTS_SESSION_LOGON or WTS_REMOTE_CONNECT).
 func (s *RDSSupervisor) HandleSessionLogon(session WTSSession) {
 	if !session.IsRDP || !session.IsActive {
@@ -141,18 +161,20 @@ func (s *RDSSupervisor) HandleSessionLogoff(sessionID uint32, reason string) {
 	if sess.cancel != nil {
 		sess.cancel()
 	}
+	recordingConfirmed := true
 	if sess.recorder != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = sess.recorder.Complete(ctx, "completed", reason)
+		recordingConfirmed = s.finishRecording(ctx, sess, reason)
 		cancel()
 	}
 
 	if s.sendToCore != nil {
 		_ = s.sendToCore(map[string]any{
-			"type":           "rdp_session_end",
-			"wts_session_id": sessionID,
-			"session_id":     sess.coreSessionID,
-			"reason":         reason,
+			"type":                "rdp_session_end",
+			"wts_session_id":      sessionID,
+			"session_id":          sess.coreSessionID,
+			"reason":              reason,
+			"recording_confirmed": recordingConfirmed,
 		})
 	}
 }
@@ -226,7 +248,7 @@ func (s *RDSSupervisor) StopAll(reason string) {
 		}
 		if a.recorder != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = a.recorder.Complete(ctx, "completed", reason)
+			s.finishRecording(ctx, a, reason)
 			cancel()
 		}
 	}

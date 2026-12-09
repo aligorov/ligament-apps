@@ -32,19 +32,12 @@ func TestApplyPolicy_Serialization(t *testing.T) {
 }
 
 func TestSessionWorkerBroker_PolicyAndLockRouting(t *testing.T) {
+	hostOpsMu.Lock()
 	origLock := lockWTSSessionFn
 	origLogoff := logoffWTSSessionFn
 	origApply := applyHostPolicyFn
 	origRead := readHostPolicyFn
 	origEnum := enumerateSessionsFn
-	defer func() {
-		lockWTSSessionFn = origLock
-		logoffWTSSessionFn = origLogoff
-		applyHostPolicyFn = origApply
-		readHostPolicyFn = origRead
-		enumerateSessionsFn = origEnum
-	}()
-
 	lockWTSSessionFn = func(s WTSSession) error { return nil }
 	logoffWTSSessionFn = func(sessionID uint32, wait bool) error { return nil }
 	applyHostPolicyFn = func(cmd ApplyPolicyCommand) error { return nil }
@@ -54,6 +47,17 @@ func TestSessionWorkerBroker_PolicyAndLockRouting(t *testing.T) {
 	enumerateSessionsFn = func() ([]WTSSession, error) {
 		return []WTSSession{{SessionID: 1, Username: "bob", IsActive: true, IsConsole: true}}, nil
 	}
+	hostOpsMu.Unlock()
+
+	defer func() {
+		hostOpsMu.Lock()
+		lockWTSSessionFn = origLock
+		logoffWTSSessionFn = origLogoff
+		applyHostPolicyFn = origApply
+		readHostPolicyFn = origRead
+		enumerateSessionsFn = origEnum
+		hostOpsMu.Unlock()
+	}()
 
 	broker := NewSessionWorkerBroker(nil)
 

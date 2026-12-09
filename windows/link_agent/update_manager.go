@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,27 +19,82 @@ import (
 
 // UpdateManager координирует предзагрузку и установку релизных пакетов ПК.
 type UpdateManager struct {
-	mu       sync.Mutex
-	cacheDir string
-	status   string
-	version  string
-	progress int
-	lastErr  string
+	mu           sync.Mutex
+	cacheDir     string
+	status       string
+	version      string
+	progress     int
+	lastErr      string
+	stagedHashes map[string]string
 }
 
 func NewUpdateManager(cacheDir string) *UpdateManager {
 	if cacheDir == "" {
 		cacheDir = defaultUpdateCacheDir()
 	}
-	_ = os.MkdirAll(cacheDir, 0755)
+	_ = ensureSecureUpdateDir(cacheDir)
 	return &UpdateManager{
-		cacheDir: cacheDir,
-		status:   "idle",
+		cacheDir:     cacheDir,
+		status:       "idle",
+		stagedHashes: make(map[string]string),
 	}
 }
 
-// StageUpdate скачивает пакет во временный кэш и сверяет SHA-256.
+func validateUpdateVersion(version string) error {
+	v := strings.TrimSpace(version)
+	if v == "" || len(v) > 64 || strings.Contains(v, "..") || strings.HasPrefix(v, "-") || strings.HasPrefix(v, ".") {
+		return errors.New("invalid update version")
+	}
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		isAlphaNum := (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		if !isAlphaNum && ch != '.' && ch != '-' && ch != '_' && ch != '+' {
+			return errors.New("invalid characters in update version")
+		}
+	}
+	return nil
+}
+
+func validateExpectedSHA256(expectedSHA string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(expectedSHA))
+	if len(clean) != 64 {
+		return "", errors.New("valid sha256 checksum is required")
+	}
+	if _, err := hex.DecodeString(clean); err != nil {
+		return "", errors.New("invalid sha256 hex format")
+	}
+	return clean, nil
+}
+
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// StageUpdate скачивает пакет в защищённый кэш и строго сверяет SHA-256.
 func (m *UpdateManager) StageUpdate(ctx context.Context, rawServerURL, rawDownloadURL, version, expectedSHA string, send func(any) error) error {
+	if err := validateUpdateVersion(version); err != nil {
+		m.fail(send, version, err.Error())
+		return err
+	}
+	cleanSHA, err := validateExpectedSHA256(expectedSHA)
+	if err != nil {
+		m.fail(send, version, err.Error())
+		return err
+	}
+	if err := ensureSecureUpdateDir(m.cacheDir); err != nil {
+		m.fail(send, version, fmt.Sprintf("secure cache dir: %v", err))
+		return err
+	}
+
 	m.mu.Lock()
 	if m.status == "staging" || m.status == "applying" {
 		m.mu.Unlock()
@@ -80,7 +136,7 @@ func (m *UpdateManager) StageUpdate(ctx context.Context, rawServerURL, rawDownlo
 		return fmt.Errorf("server returned HTTP %d", resp.StatusCode)
 	}
 
-	out, err := os.Create(tempPath)
+	out, err := os.OpenFile(tempPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		m.fail(send, version, fmt.Sprintf("create temp file: %v", err))
 		return err
@@ -124,8 +180,8 @@ func (m *UpdateManager) StageUpdate(ctx context.Context, rawServerURL, rawDownlo
 	_ = out.Close()
 
 	calculatedSHA := hex.EncodeToString(hasher.Sum(nil))
-	if expectedSHA != "" && !strings.EqualFold(calculatedSHA, expectedSHA) {
-		m.fail(send, version, fmt.Sprintf("sha256 mismatch: got %s, want %s", calculatedSHA, expectedSHA))
+	if !strings.EqualFold(calculatedSHA, cleanSHA) {
+		m.fail(send, version, fmt.Sprintf("sha256 mismatch: got %s, want %s", calculatedSHA, cleanSHA))
 		return errors.New("sha256 checksum mismatch")
 	}
 
@@ -137,20 +193,56 @@ func (m *UpdateManager) StageUpdate(ctx context.Context, rawServerURL, rawDownlo
 	m.mu.Lock()
 	m.status = "staged"
 	m.progress = 100
+	m.stagedHashes[targetPath] = cleanSHA
 	m.mu.Unlock()
 
 	m.notify(send, "staged", version, 100, "")
 	return nil
 }
 
-// ApplyUpdate проверяет наличие пакета в кэше и запускает отвязанный установщик.
-func (m *UpdateManager) ApplyUpdate(ctx context.Context, rawServerURL, rawDownloadURL, version string, deadlineSec int, send func(any) error) error {
+// ApplyUpdate повторно верифицирует SHA-256 пакета в кэше и запускает установщик.
+func (m *UpdateManager) ApplyUpdate(ctx context.Context, rawServerURL, rawDownloadURL, version string, deadlineSec int, send func(any) error, expectedSHA ...string) error {
+	if err := validateUpdateVersion(version); err != nil {
+		m.fail(send, version, err.Error())
+		return err
+	}
+	var wantSHA string
+	if len(expectedSHA) > 0 && strings.TrimSpace(expectedSHA[0]) != "" {
+		var err error
+		wantSHA, err = validateExpectedSHA256(expectedSHA[0])
+		if err != nil {
+			m.fail(send, version, err.Error())
+			return err
+		}
+	}
+
 	targetPath := filepath.Join(m.cacheDir, fmt.Sprintf("ligament_%s.msi", version))
 
-	// Если пакета еще нет в кэше — докачиваем
+	m.mu.Lock()
+	stagedSHA := m.stagedHashes[targetPath]
+	m.mu.Unlock()
+	if wantSHA == "" {
+		wantSHA = stagedSHA
+	}
+
 	if _, err := os.Stat(targetPath); err != nil {
-		if stageErr := m.StageUpdate(ctx, rawServerURL, rawDownloadURL, version, "", send); stageErr != nil {
+		if wantSHA == "" {
+			m.fail(send, version, "sha256 checksum required to stage package")
+			return errors.New("sha256 checksum required to stage package")
+		}
+		if stageErr := m.StageUpdate(ctx, rawServerURL, rawDownloadURL, version, wantSHA, send); stageErr != nil {
 			return stageErr
+		}
+	} else {
+		if wantSHA == "" {
+			m.fail(send, version, "unstaged package without verified sha256")
+			return errors.New("unstaged package without verified sha256")
+		}
+		diskSHA, hErr := hashFileSHA256(targetPath)
+		if hErr != nil || !strings.EqualFold(diskSHA, wantSHA) {
+			_ = os.Remove(targetPath)
+			m.fail(send, version, "cached package sha256 verification failed")
+			return errors.New("cached package sha256 verification failed")
 		}
 	}
 
@@ -160,10 +252,6 @@ func (m *UpdateManager) ApplyUpdate(ctx context.Context, rawServerURL, rawDownlo
 
 	m.notify(send, "applying", version, 100, "")
 
-	// Задержка перед стартом отвязанного установщика — 5 секунд (или меньше для тестов),
-	// чтобы успеть отправить уведомление "applying" через сокет и освободить ресурсы.
-	// deadlineSec (например, 900 сек) является общим таймаутом операции на сервере,
-	// и не должен использоваться в качестве паузы перед установкой.
 	startupDelaySec := 5
 	if deadlineSec > 0 && deadlineSec < 5 {
 		startupDelaySec = deadlineSec
@@ -195,22 +283,48 @@ func (m *UpdateManager) fail(send func(any) error, version, errStr string) {
 	m.notify(send, "failed", version, 0, errStr)
 }
 
+func isLoopbackHost(host string) bool {
+	h := host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 func resolvePackageURL(base, path string) (string, error) {
+	var resolved *url.URL
 	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
-		return path, nil
+		u, err := url.Parse(path)
+		if err != nil {
+			return "", err
+		}
+		resolved = u
+	} else {
+		baseURL, err := url.Parse(base)
+		if err != nil {
+			return "", err
+		}
+		if baseURL.Scheme == "wss" {
+			baseURL.Scheme = "https"
+		} else if baseURL.Scheme == "ws" {
+			baseURL.Scheme = "http"
+		}
+		relURL, err := url.Parse(path)
+		if err != nil {
+			return "", err
+		}
+		resolved = baseURL.ResolveReference(relURL)
 	}
-	baseURL, err := url.Parse(base)
-	if err != nil {
-		return "", err
+	if resolved == nil || resolved.Host == "" {
+		return "", errors.New("empty download host")
 	}
-	if baseURL.Scheme == "wss" {
-		baseURL.Scheme = "https"
-	} else if baseURL.Scheme == "ws" {
-		baseURL.Scheme = "http"
+	if resolved.Scheme != "https" && !(resolved.Scheme == "http" && isLoopbackHost(resolved.Host)) {
+		return "", errors.New("insecure download scheme: https required")
 	}
-	relURL, err := url.Parse(path)
-	if err != nil {
-		return "", err
-	}
-	return baseURL.ResolveReference(relURL).String(), nil
+	return resolved.String(), nil
 }

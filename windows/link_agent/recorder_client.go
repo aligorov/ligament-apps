@@ -65,6 +65,25 @@ type BatchACK struct {
 	Status              string `json:"status"`
 }
 
+type recordingBatch struct {
+	SessionID       string          `json:"session_id"`
+	Epoch           int64           `json:"epoch"`
+	LeaseTTLSeconds int             `json:"lease_ttl_seconds"`
+	Frames          []RecordedFrame `json:"frames"`
+	Events          []RecordedEvent `json:"events"`
+}
+
+func (b recordingBatch) lastSequence() int64 {
+	var last int64
+	for _, f := range b.Frames {
+		last = max(last, f.Seq)
+	}
+	for _, e := range b.Events {
+		last = max(last, e.Seq)
+	}
+	return last
+}
+
 // RecorderClient implements the Ligament Link/RDS Recorder Ingest protocol in pure Go.
 type RecorderClient struct {
 	cfg        RecorderClientConfig
@@ -73,6 +92,7 @@ type RecorderClient struct {
 	seqCounter atomic.Int64
 	spoolIndex atomic.Int64
 	ackedSeq   atomic.Int64
+	deliveryMu sync.Mutex // Serialize spool, live delivery, and session completion.
 
 	mu            sync.Mutex
 	pendingFrames []RecordedFrame
@@ -119,6 +139,20 @@ func NewRecorderClient(cfg RecorderClientConfig) (*RecorderClient, error) {
 		pendingEvents: make([]RecordedEvent, 0, 32),
 		startedAt:     time.Now().UTC(),
 	}
+	if cfg.Spooler != nil {
+		pending, err := cfg.Spooler.ReadPendingBatches(cfg.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range pending {
+			last, err := rc.spooledLastSequence(b)
+			if err != nil {
+				return nil, err
+			}
+			rc.seqCounter.Store(max(rc.seqCounter.Load(), last))
+			rc.spoolIndex.Store(max(rc.spoolIndex.Load(), b.BatchIndex))
+		}
+	}
 	return rc, nil
 }
 
@@ -136,9 +170,6 @@ func (c *RecorderClient) EnqueueFrame(frame RecordedFrame) bool {
 		return false
 	}
 
-	if frame.Seq <= 0 {
-		frame.Seq = c.NextSeq()
-	}
 	if frame.MonitorID == "" {
 		frame.MonitorID = "primary"
 	}
@@ -152,6 +183,9 @@ func (c *RecorderClient) EnqueueFrame(frame RecordedFrame) bool {
 		if frame.FrameKind == "periodic" {
 			return false
 		}
+	}
+	if frame.Seq <= 0 {
+		frame.Seq = c.NextSeq()
 	}
 
 	c.pendingFrames = append(c.pendingFrames, frame)
@@ -189,121 +223,106 @@ func (c *RecorderClient) IsThrottled() bool {
 // Flush builds a batch of pending items and attempts to send it to the Recorder.
 // If sending fails and Spooler is configured, it spills the batch to disk.
 func (c *RecorderClient) Flush(ctx context.Context) error {
-	c.mu.Lock()
-	if len(c.pendingFrames) == 0 && len(c.pendingEvents) == 0 {
-		closed := c.closed
-		lastAck := c.lastAckAt
-		if lastAck.IsZero() {
-			lastAck = c.startedAt
-		}
-		c.mu.Unlock()
-		// Check if there are spooled batches to drain
-		if err := c.drainSpool(ctx); err != nil {
-			return err
-		}
-		if closed || time.Since(lastAck) < 20*time.Second {
-			return nil
-		}
-		keepaliveBody, err := json.Marshal(map[string]any{
-			"session_id":        c.cfg.SessionID,
-			"epoch":             c.cfg.Epoch,
-			"lease_ttl_seconds": int(c.cfg.LeaseTTL.Seconds()),
-			"frames":            []RecordedFrame{},
-			"events":            []RecordedEvent{},
-		})
-		if err != nil {
-			return nil
-		}
-		if _, err := c.postBatchHTTP(ctx, keepaliveBody); err == nil {
-			c.mu.Lock()
-			c.lastAckAt = time.Now().UTC()
-			c.mu.Unlock()
-		}
+	c.deliveryMu.Lock()
+	defer c.deliveryMu.Unlock()
+	if c.closed {
 		return nil
 	}
-
-	// Build batch within MaxBatchBytes limit
-	batchFrames := make([]RecordedFrame, 0, len(c.pendingFrames))
-	batchEvents := make([]RecordedEvent, 0, len(c.pendingEvents))
-	currentBytes := 128
-	framesToDrop := 0
-	eventsToDrop := 0
-
-	for _, f := range c.pendingFrames {
-		fSize := len(f.PayloadBase64) + 128
-		if len(batchFrames) > 0 && currentBytes+fSize > c.cfg.MaxBatchBytes {
-			break
-		}
-		batchFrames = append(batchFrames, f)
-		currentBytes += fSize
-		framesToDrop++
+	drainErr := c.drainSpool(ctx)
+	processed, spooled, err := c.flushBatch(ctx, drainErr)
+	if spooled {
+		return nil
+	}
+	if processed || drainErr != nil {
+		return errors.Join(drainErr, err)
 	}
 
-	for _, e := range c.pendingEvents {
-		eSize := 256
-		if len(batchEvents) > 0 && currentBytes+eSize > c.cfg.MaxBatchBytes {
-			break
-		}
-		batchEvents = append(batchEvents, e)
-		currentBytes += eSize
-		eventsToDrop++
+	lastAck := c.lastAckAt
+	if lastAck.IsZero() {
+		lastAck = c.startedAt
 	}
-
-	c.pendingFrames = c.pendingFrames[framesToDrop:]
-	c.pendingEvents = c.pendingEvents[eventsToDrop:]
-	c.queuedBytes -= currentBytes
-	if c.queuedBytes < 0 {
-		c.queuedBytes = 0
+	if time.Since(lastAck) < 20*time.Second {
+		return nil
 	}
-	c.mu.Unlock()
-
-	batchPayload := map[string]any{
-		"session_id":        c.cfg.SessionID,
-		"epoch":             c.cfg.Epoch,
-		"lease_ttl_seconds": int(c.cfg.LeaseTTL.Seconds()),
-		"frames":            batchFrames,
-		"events":            batchEvents,
-	}
-
-	body, err := json.Marshal(batchPayload)
+	batch := c.newBatch()
+	body, err := json.Marshal(batch)
 	if err != nil {
-		return fmt.Errorf("recorder client: marshal batch: %w", err)
+		return err
 	}
-
-	// Attempt direct HTTP POST
-	ack, sendErr := c.postBatchHTTP(ctx, body)
-	if sendErr == nil {
-		c.lastAckAt = time.Now().UTC()
-		if ack.AckHighWatermarkSeq > c.ackedSeq.Load() {
-			c.ackedSeq.Store(ack.AckHighWatermarkSeq)
-		}
-		// Successfully sent live batch - now drain any previous spooled batches
-		_ = c.drainSpool(ctx)
-		return nil
-	}
-
-	// Network / HTTP error occurred
-	if c.cfg.Spooler != nil {
-		spoolIdx := c.spoolIndex.Add(1)
-		spoolErr := c.cfg.Spooler.WriteBatch(c.cfg.SessionID, spoolIdx, body)
-		if spoolErr == nil {
-			// Spooled successfully to disk
-			return nil
-		}
-	}
-
-	if c.cfg.FailurePolicy == "strict" {
-		return fmt.Errorf("recorder client: send batch failed (strict mode): %w", sendErr)
-	}
-
-	// Resilient mode: keep going even if network is down
-	return nil
+	return c.postBatchHTTP(ctx, body, 0)
 }
 
-func (c *RecorderClient) postBatchHTTP(ctx context.Context, body []byte) (*BatchACK, error) {
+func (c *RecorderClient) newBatch() recordingBatch {
+	return recordingBatch{
+		SessionID: c.cfg.SessionID, Epoch: c.cfg.Epoch,
+		LeaseTTLSeconds: int(c.cfg.LeaseTTL.Seconds()),
+		Frames:          []RecordedFrame{},
+		Events:          []RecordedEvent{},
+	}
+}
+
+// flushBatch keeps the queued items until Recorder ACKs them or the disk copy is committed.
+func (c *RecorderClient) flushBatch(ctx context.Context, sendErr error) (processed, spooled bool, err error) {
+	batch := c.newBatch()
+	const overhead = 128
+	size := 0
+	c.mu.Lock()
+	for i, j := 0, 0; i < len(c.pendingFrames) || j < len(c.pendingEvents); {
+		isFrame := i < len(c.pendingFrames) &&
+			(j == len(c.pendingEvents) || c.pendingFrames[i].Seq < c.pendingEvents[j].Seq)
+		itemSize := 256
+		if isFrame {
+			f := c.pendingFrames[i]
+			itemSize = len(f.PayloadBase64) + len(f.WindowTitle) + len(f.ProcessName) + 128
+		}
+		if size > 0 && size+itemSize+overhead > c.cfg.MaxBatchBytes {
+			break
+		}
+		size += itemSize
+		if isFrame {
+			batch.Frames = append(batch.Frames, c.pendingFrames[i])
+			i++
+		} else {
+			batch.Events = append(batch.Events, c.pendingEvents[j])
+			j++
+		}
+	}
+	c.mu.Unlock()
+	if size == 0 {
+		return false, false, nil
+	}
+	body, err := json.Marshal(batch)
+	if err != nil {
+		return true, false, fmt.Errorf("recorder client: marshal batch: %w", err)
+	}
+	if sendErr == nil {
+		sendErr = c.postBatchHTTP(ctx, body, batch.lastSequence())
+	}
+	if sendErr != nil {
+		if c.cfg.Spooler == nil {
+			return true, false, fmt.Errorf("recorder client: batch not acknowledged: %w", sendErr)
+		}
+		spoolIdx := c.spoolIndex.Add(1)
+		if diskErr := c.cfg.Spooler.WriteBatch(c.cfg.SessionID, spoolIdx, body); diskErr != nil {
+			return true, false, errors.Join(sendErr, diskErr)
+		}
+		spooled = true
+	}
+
+	c.mu.Lock()
+	clear(c.pendingFrames[:len(batch.Frames)])
+	clear(c.pendingEvents[:len(batch.Events)])
+	c.pendingFrames = c.pendingFrames[len(batch.Frames):]
+	c.pendingEvents = c.pendingEvents[len(batch.Events):]
+	c.queuedBytes -= size
+	c.mu.Unlock()
+	return true, spooled, sendErr
+}
+
+func (c *RecorderClient) postBatchHTTP(ctx context.Context, body []byte, expectedSeq int64) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.IngestURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.cfg.IngestToken != "" {
@@ -312,29 +331,37 @@ func (c *RecorderClient) postBatchHTTP(ctx context.Context, body []byte) (*Batch
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("recorder HTTP %d: %s", resp.StatusCode, string(respBytes))
+		return fmt.Errorf("recorder batch HTTP %d", resp.StatusCode)
 	}
 
 	var ack BatchACK
-	if err := json.Unmarshal(respBytes, &ack); err != nil {
-		// If 200 OK but body format is different (e.g. Core resilient synthetic ACK), provide fallback
-		ack = BatchACK{
-			SessionID: c.cfg.SessionID,
-			Epoch:     c.cfg.Epoch,
-			Status:    "ok",
-		}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&ack); err != nil {
+		return fmt.Errorf("recorder client: decode ACK: %w", err)
 	}
-	return &ack, nil
+	if ack.SessionID != c.cfg.SessionID || ack.Epoch != c.cfg.Epoch ||
+		(ack.Status != "" && ack.Status != "ok") || ack.AckHighWatermarkSeq < expectedSeq {
+		return fmt.Errorf("recorder client: incomplete ACK (sequence %d, require %d)", ack.AckHighWatermarkSeq, expectedSeq)
+	}
+	c.ackedSeq.Store(max(ack.AckHighWatermarkSeq, c.ackedSeq.Load()))
+	c.lastAckAt = time.Now().UTC()
+	return nil
+}
+
+func (c *RecorderClient) spooledLastSequence(b SpooledBatch) (int64, error) {
+	var batch recordingBatch
+	if err := json.Unmarshal(b.Payload, &batch); err != nil {
+		return 0, fmt.Errorf("recorder client: invalid spooled batch %d: %w", b.BatchIndex, err)
+	}
+	last := batch.lastSequence()
+	if batch.SessionID != c.cfg.SessionID || batch.Epoch != c.cfg.Epoch || last <= 0 {
+		return 0, fmt.Errorf("recorder client: invalid spooled batch %d metadata", b.BatchIndex)
+	}
+	return last, nil
 }
 
 func (c *RecorderClient) drainSpool(ctx context.Context) error {
@@ -350,30 +377,44 @@ func (c *RecorderClient) drainSpool(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		ack, err := c.postBatchHTTP(ctx, b.Payload)
+		last, err := c.spooledLastSequence(b)
 		if err != nil {
-			// Still unreachable - stop draining for now
 			return err
 		}
-		if ack != nil && ack.AckHighWatermarkSeq > c.ackedSeq.Load() {
-			c.ackedSeq.Store(ack.AckHighWatermarkSeq)
+		if err := c.postBatchHTTP(ctx, b.Payload, last); err != nil {
+			return err
 		}
-		_ = c.cfg.Spooler.RemoveBatch(b.FilePath)
+		if err := c.cfg.Spooler.RemoveBatch(b.FilePath); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // Complete notifies Recorder that the session has ended and flushes all remaining items.
 func (c *RecorderClient) Complete(ctx context.Context, status, reason string) error {
+	c.deliveryMu.Lock()
+	defer c.deliveryMu.Unlock()
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()
 
-	// Flush whatever remains in memory
-	_ = c.Flush(ctx)
-
-	// Drain any remaining spooled batches
-	_ = c.drainSpool(ctx)
+	unconfirmed := c.drainSpool(ctx)
+	for {
+		processed, spooled, err := c.flushBatch(ctx, unconfirmed)
+		if !processed {
+			break
+		}
+		if err != nil && !spooled {
+			return err
+		}
+		if unconfirmed == nil {
+			unconfirmed = err
+		}
+	}
+	if unconfirmed != nil {
+		return fmt.Errorf("recorder client: session still has unconfirmed batches: %w", unconfirmed)
+	}
 
 	completeURL := strings.Replace(c.cfg.IngestURL, "/batch", "/complete", 1)
 	completePayload := map[string]any{
@@ -398,8 +439,11 @@ func (c *RecorderClient) Complete(ctx context.Context, status, reason string) er
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("recorder complete HTTP %d", resp.StatusCode)
+	}
 	if c.cfg.Spooler != nil {
-		_ = c.cfg.Spooler.RemoveSession(c.cfg.SessionID)
+		return c.cfg.Spooler.RemoveSession(c.cfg.SessionID)
 	}
 	return nil
 }

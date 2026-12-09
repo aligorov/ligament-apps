@@ -21,12 +21,13 @@ const (
 	fileAttributeDirectory = 0x10
 	fileAttributeReparse   = 0x400
 	protectedDACLInfo      = 0x80000000
+	ownerSecurityInfo      = 0x1
 	daclSecurityInfo       = 0x4
 	securityFileObject     = 1
 	moveFileReplace        = 0x1
 	moveFileWriteThrough   = 0x8
 	identityStoreMaxBytes  = 128 * 1024
-	identityStoreSDDL      = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	identityStoreSDDL      = "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 )
 
 type persistedIdentity struct {
@@ -47,10 +48,11 @@ type storeSecurityAttributes struct {
 var (
 	storeShell32                   = syscall.NewLazyDLL("shell32.dll")
 	storeSHGetFolderPath           = storeShell32.NewProc("SHGetFolderPathW")
-	storeAdvapi32                  = syscall.NewLazyDLL("advapi32.dll")
-	storeConvertSDDL               = storeAdvapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
-	storeGetSecurityDescriptorDACL = storeAdvapi32.NewProc("GetSecurityDescriptorDacl")
-	storeSetNamedSecurityInfo      = storeAdvapi32.NewProc("SetNamedSecurityInfoW")
+	storeAdvapi32                   = syscall.NewLazyDLL("advapi32.dll")
+	storeConvertSDDL                = storeAdvapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+	storeGetSecurityDescriptorDACL  = storeAdvapi32.NewProc("GetSecurityDescriptorDacl")
+	storeGetSecurityDescriptorOwner = storeAdvapi32.NewProc("GetSecurityDescriptorOwner")
+	storeSetNamedSecurityInfo       = storeAdvapi32.NewProc("SetNamedSecurityInfoW")
 	storeKernel32                  = syscall.NewLazyDLL("kernel32.dll")
 	storeCreateDirectory           = storeKernel32.NewProc("CreateDirectoryW")
 	storeGetFileAttributes         = storeKernel32.NewProc("GetFileAttributesW")
@@ -262,14 +264,28 @@ func ensureProtectedDirectory(directory string) error {
 	if r1 == 0 || present == 0 || dacl == 0 {
 		return fmt.Errorf("link agent: read identity directory ACL: %w", callErr)
 	}
-	name, err := syscall.UTF16PtrFromString(directory)
-	if err != nil {
-		return err
+	var ownerSID uintptr
+	var ownerDefaulted int32
+	_, _, _ = storeGetSecurityDescriptorOwner.Call(descriptor, uintptr(unsafe.Pointer(&ownerSID)), uintptr(unsafe.Pointer(&ownerDefaulted)))
+
+	secFlags := uintptr(daclSecurityInfo | protectedDACLInfo)
+	if ownerSID != 0 {
+		secFlags |= ownerSecurityInfo
 	}
-	r1, _, _ = storeSetNamedSecurityInfo.Call(uintptr(unsafe.Pointer(name)), securityFileObject,
-		daclSecurityInfo|protectedDACLInfo, 0, 0, dacl, 0)
-	if r1 != 0 {
-		return fmt.Errorf("link agent: secure identity directory failed: %w", syscall.Errno(r1))
+	for _, targetDir := range []string{parent, directory} {
+		name, err := syscall.UTF16PtrFromString(targetDir)
+		if err != nil {
+			return err
+		}
+		r1, _, _ = storeSetNamedSecurityInfo.Call(uintptr(unsafe.Pointer(name)), securityFileObject,
+			secFlags, ownerSID, 0, dacl, 0)
+		if r1 != 0 {
+			r2, _, _ := storeSetNamedSecurityInfo.Call(uintptr(unsafe.Pointer(name)), securityFileObject,
+				daclSecurityInfo|protectedDACLInfo, 0, 0, dacl, 0)
+			if r2 != 0 {
+				return fmt.Errorf("link agent: secure protected directory %s failed: %w", targetDir, syscall.Errno(r2))
+			}
+		}
 	}
 	return nil
 }

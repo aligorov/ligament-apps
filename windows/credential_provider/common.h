@@ -386,27 +386,76 @@ inline bool WriteSsoTicketFile(const std::wstring& domain, const std::wstring& u
         LocalFree(sidStr);
         if (sid.empty()) break;
 
-        // 2. Каталог %ProgramData%\Ligament\sso\<SID> с явным DACL
+        // 2. Каталог %ProgramData%\Ligament\sso\<SID> с явным DACL и защитой от reparse points
         wchar_t progData[MAX_PATH] = {0};
         if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, progData))) break;
-        std::wstring dir = std::wstring(progData) + L"\\Ligament\\sso\\" + sid;
+        std::wstring baseDir = std::wstring(progData) + L"\\Ligament";
+        std::wstring ssoRoot = baseDir + L"\\sso";
+        std::wstring dir = ssoRoot + L"\\" + sid;
 
-        // SDDL: protected DACL; SYSTEM и Админы full (container-inherit),
-        // SID владельца — file-read (FR = GENERIC_READ для файлов).
-        std::wstring sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FR;;;" + sid + L")";
-        SECURITY_ATTRIBUTES sa = {sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr)) {
-            LogDebug(L"sso: SDDL build failed: %lu", GetLastError());
+        struct SdGuard {
+            PSECURITY_DESCRIPTOR ptr = nullptr;
+            ~SdGuard() { if (ptr) LocalFree(ptr); }
+        };
+
+        SdGuard rootSd;
+        SECURITY_ATTRIBUTES rootSa = {sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &rootSd.ptr, nullptr)) {
+            LogDebug(L"sso: root SDDL build failed: %lu", GetLastError());
+            break;
+        }
+        rootSa.lpSecurityDescriptor = rootSd.ptr;
+
+        auto ensureNoReparseDir = [](const std::wstring& p, SECURITY_ATTRIBUTES* pAttr) -> bool {
+            if (!CreateDirectoryW(p.c_str(), pAttr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                return false;
+            }
+            DWORD attr = GetFileAttributesW(p.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                return false;
+            }
+            return true;
+        };
+
+        if (!ensureNoReparseDir(baseDir, &rootSa) || !ensureNoReparseDir(ssoRoot, &rootSa)) {
+            LogDebug(L"sso: parent directory validation failed");
             break;
         }
 
-        SECURITY_ATTRIBUTES* pSa = &sa;
-        CreateDirectoryW(dir.c_str(), pSa); // уже существует — ок
+        // SDDL: protected DACL; SYSTEM и Админы full (container-inherit),
+        // SID владельца — чтение каталога/файла.
+        std::wstring sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;" + sid + L")";
+        SdGuard userSd;
+        SECURITY_ATTRIBUTES sa = {sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &userSd.ptr, nullptr)) {
+            LogDebug(L"sso: SDDL build failed: %lu", GetLastError());
+            break;
+        }
+        sa.lpSecurityDescriptor = userSd.ptr;
 
-        // 3. Атомарная запись: tmp-файл + MoveFileEx(REPLACE)
+        SECURITY_ATTRIBUTES* pSa = &sa;
+        if (!ensureNoReparseDir(dir, pSa)) {
+            LogDebug(L"sso: user sso directory validation failed");
+            break;
+        }
+        BOOL daclPresent = FALSE, daclDefaulted = FALSE;
+        PACL pDacl = nullptr;
+        if (GetSecurityDescriptorDacl(userSd.ptr, &daclPresent, &pDacl, &daclDefaulted) && daclPresent && pDacl) {
+            SetNamedSecurityInfoW(const_cast<LPWSTR>(dir.c_str()), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, pDacl, nullptr);
+        }
+
+        // 3. Атомарная запись: tmp-файл + MoveFileEx(REPLACE) с защитой от симлинков
         std::wstring tmp = dir + L"\\sso.bin.tmp";
         std::wstring dst = dir + L"\\sso.bin";
-        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, pSa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD dstAttr = GetFileAttributesW(dst.c_str());
+        if (dstAttr != INVALID_FILE_ATTRIBUTES && (dstAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            LogDebug(L"sso: destination is a reparse point, aborting");
+            break;
+        }
+        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, pSa, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             LogDebug(L"sso: CreateFileW(tmp) failed: %lu", GetLastError());
             break;

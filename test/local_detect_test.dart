@@ -55,7 +55,7 @@ void main() {
       expect(r.headers.containsKey('Access-Control-Allow-Origin'), isFalse);
     });
 
-    test('A-8: localhost-Origin и literal "null" проходят', () {
+    test('A-8: localhost-Origin проходит, а literal "null" (sandboxed iframe) отклоняется на GET /ligament', () {
       expect(
         localDetectResponse('GET', '/ligament', 'x',
                 origin: 'http://localhost:3000')
@@ -70,7 +70,7 @@ void main() {
       );
       expect(
         localDetectResponse('GET', '/ligament', 'x', origin: 'null').status,
-        200,
+        403,
       );
     });
 

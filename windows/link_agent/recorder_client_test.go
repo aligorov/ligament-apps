@@ -3,9 +3,14 @@ package linkagent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -19,6 +24,7 @@ func TestRecorderClient_DirectFlush(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(BatchACK{
 				SessionID:           "test-sess",
+				Epoch:               1,
 				AckHighWatermarkSeq: 10,
 				Status:              "ok",
 			})
@@ -90,6 +96,7 @@ func TestRecorderClient_SpoolFallbackAndDrain(t *testing.T) {
 			successfulBatches.Add(1)
 			_ = json.NewEncoder(w).Encode(BatchACK{
 				SessionID:           "sess-spool",
+				Epoch:               1,
 				AckHighWatermarkSeq: 5,
 				Status:              "ok",
 			})
@@ -150,5 +157,235 @@ func TestRecorderClient_SpoolFallbackAndDrain(t *testing.T) {
 
 	if successfulBatches.Load() != 2 {
 		t.Fatalf("expected 2 successful batches (1 live + 1 spooled), got %d", successfulBatches.Load())
+	}
+}
+
+func TestRecorderClientKeepsUnconfirmedBatchOnDisk(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		ack  string
+	}{
+		{"buffered_by_core", `{"session_id":"sess","epoch":1,"status":"buffered_locally","ack_high_watermark_seq":0,"first_frame_acked":true}`},
+		{"partial_watermark", `{"session_id":"sess","epoch":1,"ack_high_watermark_seq":1}`},
+		{"different_session", `{"session_id":"other","epoch":1,"ack_high_watermark_seq":2}`},
+		{"different_epoch", `{"session_id":"sess","epoch":2,"ack_high_watermark_seq":2}`},
+		{"malformed", `invalid response`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			spooler, err := NewDiskSpooler(dir, 1024*1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var recovered atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if recovered.Load() {
+					_, _ = fmt.Fprint(w, `{"session_id":"sess","epoch":1,"ack_high_watermark_seq":2}`)
+					return
+				}
+				_, _ = fmt.Fprint(w, test.ack)
+			}))
+			defer server.Close()
+			client, err := NewRecorderClient(RecorderClientConfig{
+				SessionID: "sess", IngestURL: server.URL + "/batch",
+				Spooler: spooler, HTTPClient: server.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.EnqueueFrame(RecordedFrame{FrameKind: "periodic"})
+			client.EnqueueEvent(RecordedEvent{EventType: "lock"})
+			if err := client.Flush(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			// Reopen from disk; a second invalid ACK cannot remove the only copy.
+			reopened, err := NewDiskSpooler(dir, 1024*1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err = NewRecorderClient(RecorderClientConfig{
+				SessionID: "sess", IngestURL: server.URL + "/batch",
+				Spooler: reopened, HTTPClient: server.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Flush(t.Context()); err == nil {
+				t.Fatal("expected incomplete spool drain")
+			}
+			pending, err := reopened.ReadPendingBatches("sess")
+			if err != nil || len(pending) != 1 || client.ackedSeq.Load() != 0 {
+				t.Fatalf("batch lost or falsely acknowledged: pending=%d ack=%d err=%v",
+					len(pending), client.ackedSeq.Load(), err)
+			}
+			if seq := client.seqCounter.Load(); seq != 2 {
+				t.Fatalf("reopened client forgot queued sequence: %d", seq)
+			}
+			recovered.Store(true)
+			if err := client.Flush(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			pending, err = reopened.ReadPendingBatches("sess")
+			if err != nil || len(pending) != 0 || client.ackedSeq.Load() != 2 {
+				t.Fatalf("recovered ACK did not drain batch: pending=%d ack=%d err=%v",
+					len(pending), client.ackedSeq.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRecorderClientCompletesAfterEverySequenceIsPersisted(t *testing.T) {
+	dir := t.TempDir()
+	spooler, err := NewDiskSpooler(filepath.Join(dir, "spool"), 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, "committed")
+	var available atomic.Bool
+	var completions atomic.Int64
+	var mu sync.Mutex
+	var watermark int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/complete" {
+			completions.Add(1)
+			return
+		}
+		if !available.Load() {
+			_, _ = fmt.Fprint(w, `{"session_id":"sess","epoch":1,"status":"buffered_locally"}`)
+			return
+		}
+		var batch recordingBatch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			http.Error(w, "bad batch", http.StatusBadRequest)
+			return
+		}
+		var sequences []int64
+		for _, frame := range batch.Frames {
+			sequences = append(sequences, frame.Seq)
+		}
+		for _, event := range batch.Events {
+			sequences = append(sequences, event.Seq)
+		}
+		sort.Slice(sequences, func(i, j int) bool { return sequences[i] < sequences[j] })
+		mu.Lock()
+		defer mu.Unlock()
+		file, err := os.OpenFile(archive, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			http.Error(w, "open archive", http.StatusInternalServerError)
+			return
+		}
+		defer file.Close()
+		for _, seq := range sequences {
+			if seq <= watermark {
+				continue
+			}
+			if seq != watermark+1 {
+				http.Error(w, "sequence gap", http.StatusConflict)
+				return
+			}
+			if _, err := fmt.Fprintln(file, seq); err != nil {
+				http.Error(w, "write archive", http.StatusInternalServerError)
+				return
+			}
+			watermark = seq
+		}
+		if err := file.Sync(); err != nil {
+			http.Error(w, "sync archive", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(BatchACK{SessionID: "sess", Epoch: 1, AckHighWatermarkSeq: watermark})
+	}))
+	defer server.Close()
+	client, err := NewRecorderClient(RecorderClientConfig{
+		SessionID: "sess", IngestURL: server.URL + "/batch", MaxBatchBytes: 350,
+		Spooler: spooler, HTTPClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.EnqueueEvent(RecordedEvent{EventType: "logon"})
+	client.EnqueueFrame(RecordedFrame{FrameKind: "periodic"})
+	client.EnqueueEvent(RecordedEvent{EventType: "unlock"})
+	client.EnqueueFrame(RecordedFrame{FrameKind: "periodic"})
+	if err := client.Complete(t.Context(), "completed", "logoff"); err == nil {
+		t.Fatal("finalized despite incomplete ACK")
+	}
+	stored, err := spooler.ReadPendingBatches("sess")
+	if err != nil || len(stored) != 4 || completions.Load() != 0 {
+		t.Fatalf("unexpected end on outage: stored=%d completions=%d err=%v",
+			len(stored), completions.Load(), err)
+	}
+	// Recover while the session can still accept recordings.
+	available.Store(true)
+	if err := client.Complete(t.Context(), "completed", "logoff"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(archive)
+	if err != nil || string(data) != "1\n2\n3\n4\n" || completions.Load() != 1 {
+		t.Fatalf("archive=%q completions=%d err=%v", data, completions.Load(), err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "spool", "sess")); !os.IsNotExist(err) {
+		t.Fatalf("spool was not removed after complete: %v", err)
+	}
+}
+
+func TestRecorderClientDoesNotSkipSequenceOnQueueRejection(t *testing.T) {
+	client, err := NewRecorderClient(RecorderClientConfig{
+		SessionID: "sess", IngestURL: "http://fixture.invalid/batch", MaxQueueBytes: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !client.EnqueueFrame(RecordedFrame{FrameKind: "periodic"}) ||
+		client.EnqueueFrame(RecordedFrame{FrameKind: "periodic"}) {
+		t.Fatal("expected one admitted and one rejected periodic frame")
+	}
+	client.EnqueueEvent(RecordedEvent{EventType: "lock"})
+	if got := []int64{client.pendingFrames[0].Seq, client.pendingEvents[0].Seq}; !reflect.DeepEqual(got, []int64{1, 2}) {
+		t.Fatalf("dropped frame consumed a sequence: %v", got)
+	}
+}
+
+func TestRDSSupervisorRetriesBeforeReportingCompletedLogoff(t *testing.T) {
+	const session = "sess-retry"
+	var batches atomic.Int64
+	var completed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/complete" {
+			completed.Store(true)
+			return
+		}
+		if batches.Add(1) == 1 {
+			_, _ = fmt.Fprint(w, `{"session_id":"sess-retry","epoch":1,"status":"buffered_locally"}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"session_id":"sess-retry","epoch":1,"ack_high_watermark_seq":1}`)
+	}))
+	defer server.Close()
+	var ended bool
+	supervisor, err := NewRDSSupervisor(t.TempDir(), func(event any) error {
+		ended = true
+		if data, ok := event.(map[string]any); !ok ||
+			data["type"] != "rdp_session_end" || data["recording_confirmed"] != true || !completed.Load() {
+			t.Errorf("session ended before pending data was accepted: %+v", event)
+		}
+		return nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewRecorderClient(RecorderClientConfig{
+		SessionID: session, IngestURL: server.URL + "/batch",
+		Spooler: supervisor.spooler, HTTPClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.EnqueueEvent(RecordedEvent{EventType: "logoff"})
+	supervisor.sessions[7] = &activeRDSSession{coreSessionID: session, recorder: client}
+	supervisor.HandleSessionLogoff(7, "user_logout")
+	if !ended || batches.Load() != 2 || !completed.Load() {
+		t.Fatalf("logoff retry did not finish: ended=%t attempts=%d completed=%t",
+			ended, batches.Load(), completed.Load())
 	}
 }

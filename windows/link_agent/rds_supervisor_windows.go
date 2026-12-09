@@ -211,7 +211,6 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 					var frame WorkerFrameMessage
 					if json.Unmarshal(payload, &frame) == nil {
 						active.recorder.EnqueueFrame(RecordedFrame{
-							Seq:           active.recorder.NextSeq(),
 							FrameKind:     "periodic",
 							Width:         frame.Width,
 							Height:        frame.Height,
@@ -226,7 +225,6 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 					var ev WorkerEventMessage
 					if json.Unmarshal(payload, &ev) == nil {
 						active.recorder.EnqueueEvent(RecordedEvent{
-							Seq:        active.recorder.NextSeq(),
 							EventType:  ev.EventKind,
 							Source:     "host_system",
 							OccurredAt: ev.OccurredAt,

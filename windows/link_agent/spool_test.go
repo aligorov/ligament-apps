@@ -2,7 +2,6 @@ package linkagent
 
 import (
 	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -73,8 +72,8 @@ func TestDiskSpooler_QuotaEnforcement(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	// Max 500 bytes quota
-	spooler, err := NewDiskSpooler(tempDir, 500)
+	// One chunk fits, two exceed the quota.
+	spooler, err := NewDiskSpooler(tempDir, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,23 +83,20 @@ func TestDiskSpooler_QuotaEnforcement(t *testing.T) {
 		largePayload[i] = 'A'
 	}
 
-	// Session 1
-	_ = spooler.WriteBatch("sess-old", 1, largePayload)
-
-	// Session 2 will push total size over 500 bytes and trigger quota eviction of sess-old
-	_ = spooler.WriteBatch("sess-new", 1, largePayload)
-
-	// sess-new should exist
-	sessNewBatches, _ := spooler.ReadPendingBatches("sess-new")
-	if len(sessNewBatches) == 0 {
-		t.Fatalf("sess-new should exist")
+	if err := spooler.WriteBatch("sess-old", 1, largePayload); err != nil {
+		t.Fatal(err)
 	}
-
-	// sess-old might have been evicted to keep total within 500 bytes
-	oldPath := filepath.Join(tempDir, "sess-old")
-	_, statErr := os.Stat(oldPath)
-	if statErr == nil {
-		// If both existed, total size exceeded quota
-		t.Log("Note: sess-old still exists, verifying quota logic")
+	if err := spooler.WriteBatch("sess-new", 1, largePayload); err == nil {
+		t.Fatal("admitted a batch above quota")
+	}
+	old, err := spooler.ReadPendingBatches("sess-old")
+	if err != nil || len(old) != 1 {
+		t.Fatalf("unacknowledged session lost at quota: %v", err)
+	}
+	if err := spooler.RemoveBatch(old[0].FilePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := spooler.WriteBatch("sess-new", 1, largePayload); err != nil {
+		t.Fatal(err)
 	}
 }

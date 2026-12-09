@@ -120,17 +120,36 @@ class LocalDetectService {
     return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 
-  static String _wakeTokenFilePath() =>
-      '${Directory.systemTemp.path}${Platform.pathSeparator}$wakeTokenFileName';
+  static String _wakeTokenFilePath() {
+    if (!kIsWeb && Platform.isLinux) {
+      final runtimeDir = Platform.environment['XDG_RUNTIME_DIR'];
+      if (runtimeDir != null &&
+          runtimeDir.isNotEmpty &&
+          Directory(runtimeDir).existsSync()) {
+        return '$runtimeDir${Platform.pathSeparator}$wakeTokenFileName';
+      }
+      final rawUser =
+          Platform.environment['USER'] ?? Platform.environment['LOGNAME'] ?? '';
+      final safeUser = rawUser.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '');
+      if (safeUser.isNotEmpty) {
+        return '${Directory.systemTemp.path}${Platform.pathSeparator}$wakeTokenFileName-$safeUser';
+      }
+    }
+    return '${Directory.systemTemp.path}${Platform.pathSeparator}$wakeTokenFileName';
+  }
 
   /// Запись wake-токена для локальных вызывающих /autoshare (второй
-  /// экземпляр приложения). Каталог пер-пользовательский; на POSIX
-  /// дополнительно сужаем права до 0600 (best-effort).
+  /// экземпляр приложения). На POSIX права 0600 выставляются на пустом файле
+  /// ДО записи секрета, чтобы исключить окно чтения другими пользователями.
   static Future<void> _publishWakeToken(String token) async {
     try {
       final path = _wakeTokenFilePath();
       final file = File(path);
-      await file.writeAsString(token, flush: true);
+      final type = await FileSystemEntity.type(path, followLinks: false);
+      if (type == FileSystemEntityType.link) {
+        await Link(path).delete();
+      }
+      await file.writeAsString('', flush: true);
       if (!kIsWeb && (Platform.isLinux || Platform.isMacOS)) {
         try {
           final res = await Process.run('chmod', ['600', path]);
@@ -139,6 +158,7 @@ class LocalDetectService {
           }
         } catch (_) {}
       }
+      await file.writeAsString(token, flush: true);
     } catch (e) {
       debugPrint('local_detect: WARN не удалось опубликовать wake-токен: $e');
     }
@@ -263,7 +283,8 @@ class LocalDetectService {
 /// времени); [expectedToken] == null — слушатель не поднял токен, отказ.
 bool autoshareAuthorized(
     String? origin, String? presentedToken, String? expectedToken) {
-  if (origin != null && !localDetectOriginAllowed(origin, null)) {
+  if (origin != null &&
+      !localDetectOriginAllowed(origin, null, allowLiteralNull: true)) {
     return false;
   }
   if (expectedToken == null || presentedToken == null) {
@@ -323,9 +344,14 @@ String? _normalizedOrigin(Uri uri) {
 /// - [serverOrigin] — origin настроенного сервера (только для GET /ligament:
 ///   вызывающий сам решает, передавать ли его; /autoshare передаёт null).
 /// Всё прочее (в т.ч. любые публичные сайты) — запрещено.
-bool localDetectOriginAllowed(String origin, String? serverOrigin) {
+bool localDetectOriginAllowed(
+  String origin,
+  String? serverOrigin, {
+  bool allowLiteralNull = false,
+}) {
   final trimmed = origin.trim();
-  if (trimmed.isEmpty || trimmed.toLowerCase() == 'null') return true;
+  if (trimmed.isEmpty) return true;
+  if (trimmed.toLowerCase() == 'null') return allowLiteralNull;
   final uri = Uri.tryParse(trimmed);
   if (uri == null) return false;
   final host = uri.host.toLowerCase();

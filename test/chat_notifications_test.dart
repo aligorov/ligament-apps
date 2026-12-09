@@ -124,28 +124,32 @@ void main() {
     });
 
     test('AlertService deduplicates identical chat notifications within 5s window', () async {
+      const body = 'Пропущенный вызов тест';
       await AlertService.instance.init();
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      localNotificationCalls.clear();
 
-      await AlertService.instance.triggerChatUnreadNotification(
+      final first = AlertService.instance.triggerChatUnreadNotification(
         title: 'Alice',
-        body: 'Пропущенный вызов тест',
+        body: body,
         chatId: 'chat-alert-1',
       );
       await AlertService.instance.triggerChatUnreadNotification(
         title: 'Alice',
-        body: 'Пропущенный вызов тест',
+        body: body,
         chatId: 'chat-alert-1',
       );
+      await first;
       await AlertService.instance.triggerChatUnreadNotification(
         title: 'Bob',
-        body: 'Пропущенный вызов тест',
+        body: body,
         chatId: 'chat-alert-2',
       );
 
-      final showCalls = localNotificationCalls.where((c) => c.method == 'show').toList();
-      expect(showCalls.length, 2);
+      final recipients = localNotificationCalls
+          .where((call) => call.method == 'show')
+          .map((call) => call.arguments as Map<Object?, Object?>)
+          .where((args) => args['body'] == body)
+          .map((args) => args['payload']);
+      expect(recipients, unorderedEquals(['chat-alert-1', 'chat-alert-2']));
     });
 
     test('sendMessage does not duplicate message when WebSocket echo arrives before HTTP response', () async {

@@ -3,11 +3,14 @@
 package linkagent
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 )
 
 func defaultUpdateCacheDir() string {
@@ -18,56 +21,75 @@ func defaultUpdateCacheDir() string {
 	return filepath.Join(progData, "Ligament", "cache")
 }
 
+func ensureSecureUpdateDir(dir string) error {
+	return ensureProtectedDirectory(dir)
+}
+
 func executeInstallerDetached(msiPath string, waitSeconds int) error {
+	cleanMSI := filepath.Clean(msiPath)
+	if strings.ContainsAny(cleanMSI, `"&|<>^`+"\r\n") {
+		return errors.New("unsafe installer path")
+	}
+	if err := rejectReparsePoint(cleanMSI); err != nil {
+		return err
+	}
+
 	progData := os.Getenv("ProgramData")
 	if progData == "" {
 		progData = `C:\ProgramData`
 	}
-	ligamentDir := filepath.Join(progData, "Ligament")
-	_ = os.MkdirAll(ligamentDir, 0755)
+	cacheDir := filepath.Join(progData, "Ligament", "cache")
+	if err := ensureProtectedDirectory(cacheDir); err != nil {
+		return fmt.Errorf("secure update directory: %w", err)
+	}
+	ligamentDir := filepath.Dir(cacheDir)
 
 	lockFile := filepath.Join(ligamentDir, "upgrading.lock")
 	logFile := filepath.Join(ligamentDir, "update.log")
-	scriptFile := filepath.Join(ligamentDir, "run_upgrade.cmd")
 
-	// 1. Создаем lock-файл для сторожа
-	_ = os.WriteFile(lockFile, []byte("upgrading"), 0644)
+	if err := os.WriteFile(lockFile, []byte("upgrading"), 0o600); err != nil {
+		return fmt.Errorf("write upgrade lock: %w", err)
+	}
 
-	// 2. Формируем надёжный bat-скрипт:
-	// - ping вместо timeout, т.к. в Session 0 timeout.exe падает
-	// - taskkill завершает работающий GUI-процесс в сессиях пользователей, предотвращая блокировку файлов
-	// - MSIRESTARTMANAGERCONTROL=Disable предотвращает зависание Restart Manager в Session 0 при Files-in-Use
 	if waitSeconds <= 0 {
 		waitSeconds = 5
 	}
-	scriptContent := fmt.Sprintf(
-		"@echo off\r\n"+
-			"ping 127.0.0.1 -n %d >nul\r\n"+
-			"taskkill /f /im ligament_authenticator.exe >nul 2>&1\r\n"+
-			"msiexec.exe /i \"%s\" /qn /norestart MSIRESTARTMANAGERCONTROL=Disable /l*v \"%s\"\r\n"+
-			"del /f /q \"%s\"\r\n",
-		waitSeconds+1, msiPath, logFile, lockFile,
-	)
-	if err := os.WriteFile(scriptFile, []byte(scriptContent), 0755); err != nil {
-		return fmt.Errorf("write upgrade script: %w", err)
-	}
 
-	// 3. Запуск отвязанным от процесса службы агента с CREATE_NO_WINDOW
-	cmd := exec.Command("cmd.exe")
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CmdLine:       fmt.Sprintf(`cmd.exe /c "%s"`, scriptFile),
-		HideWindow:    true,
-		CreationFlags: 0x08000000 | syscall.CREATE_NEW_PROCESS_GROUP, // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
 	}
+	sys32 := filepath.Join(sysRoot, "System32")
+	taskkillExe := filepath.Join(sys32, "taskkill.exe")
+	msiexecExe := filepath.Join(sys32, "msiexec.exe")
 
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start detached upgrade script: %w", err)
-	}
+	// Запускаем установку из горутины без bat-скрипта и cmd.exe /c, исключая командные инъекции.
+	go func() {
+		time.Sleep(time.Duration(waitSeconds) * time.Second)
+		killCmd := exec.Command(taskkillExe, "/f", "/im", "ligament_authenticator.exe")
+		killCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		_ = killCmd.Run()
 
-	// Освобождаем дескриптор процесса, чтобы служба не удерживала его
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
-	}
+		cmd := exec.Command(
+			msiexecExe,
+			"/i", cleanMSI,
+			"/qn",
+			"/norestart",
+			"MSIRESTARTMANAGERCONTROL=Disable",
+			"/l*v", logFile,
+		)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: 0x08000000 | syscall.CREATE_NEW_PROCESS_GROUP,
+		}
+		if err := cmd.Start(); err != nil {
+			_ = os.Remove(lockFile)
+			return
+		}
+		if cmd.Process != nil {
+			_ = cmd.Process.Release()
+		}
+	}()
 
 	return nil
 }

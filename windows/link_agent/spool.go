@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,7 +59,12 @@ func (s *DiskSpooler) WriteBatch(sessionID string, batchIndex int64, payload []b
 
 	fileName := fmt.Sprintf("%012d.chunk", batchIndex)
 	filePath := filepath.Join(sessionDir, fileName)
-	tempPath := filePath + ".tmp"
+	if _, err := os.Lstat(filePath); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return fmt.Errorf("spooler: check chunk: %w", err)
+		}
+		return fmt.Errorf("spooler: chunk %s still awaiting ACK", fileName)
+	}
 
 	record := SpooledBatch{
 		SessionID:  sessionID,
@@ -72,16 +78,42 @@ func (s *DiskSpooler) WriteBatch(sessionID string, batchIndex int64, payload []b
 		return fmt.Errorf("spooler: marshal batch: %w", err)
 	}
 
-	if err := os.WriteFile(tempPath, data, 0o600); err != nil {
-		return fmt.Errorf("spooler: write temp chunk: %w", err)
+	var used int64
+	err = filepath.WalkDir(s.baseDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || filepath.Ext(path) != ".chunk" {
+			return nil
+		}
+		info, err := entry.Info()
+		if err == nil {
+			used += info.Size()
+		}
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("spooler: check quota: %w", err)
+	}
+	if used+int64(len(data)) > s.maxBytes {
+		return fmt.Errorf("spooler: quota reached (%d bytes), queued chunks still await ACK", s.maxBytes)
 	}
 
-	if err := os.Rename(tempPath, filePath); err != nil {
-		_ = os.Remove(tempPath)
+	f, err := os.CreateTemp(sessionDir, fileName+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("spooler: create temp chunk: %w", err)
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("spooler: persist temp chunk: %w", err)
+	}
+	if err := os.Rename(f.Name(), filePath); err != nil {
 		return fmt.Errorf("spooler: commit chunk: %w", err)
 	}
-
-	s.enforceQuotaLocked(sessionID)
 	return nil
 }
 
@@ -107,15 +139,18 @@ func (s *DiskSpooler) ReadPendingBatches(sessionID string) ([]SpooledBatch, erro
 		path := filepath.Join(sessionDir, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("spooler: stat chunk %s: %w", entry.Name(), err)
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("spooler: read chunk %s: %w", entry.Name(), err)
 		}
 		var record SpooledBatch
 		if err := json.Unmarshal(data, &record); err != nil {
-			continue
+			return nil, fmt.Errorf("spooler: decode chunk %s: %w", entry.Name(), err)
+		}
+		if record.SessionID != sessionID || record.BatchIndex <= 0 || len(record.Payload) == 0 {
+			return nil, fmt.Errorf("spooler: invalid chunk %s metadata", entry.Name())
 		}
 		record.FilePath = path
 		record.ByteSize = info.Size()
@@ -142,66 +177,4 @@ func (s *DiskSpooler) RemoveSession(sessionID string) error {
 	defer s.mu.Unlock()
 	sessionDir := filepath.Join(s.baseDir, sessionID)
 	return os.RemoveAll(sessionDir)
-}
-
-// enforceQuotaLocked prunes oldest session directories if total spool size exceeds maxBytes,
-// preserving the currently active session.
-func (s *DiskSpooler) enforceQuotaLocked(protectSessionID string) {
-	var totalBytes int64
-	type dirInfo struct {
-		id      string
-		path    string
-		modTime time.Time
-		size    int64
-	}
-	var dirs []dirInfo
-
-	sessions, err := os.ReadDir(s.baseDir)
-	if err != nil {
-		return
-	}
-
-	for _, sess := range sessions {
-		if !sess.IsDir() {
-			continue
-		}
-		dirPath := filepath.Join(s.baseDir, sess.Name())
-		var dirSize int64
-		var oldest time.Time
-		chunks, cErr := os.ReadDir(dirPath)
-		if cErr != nil {
-			continue
-		}
-		for _, c := range chunks {
-			if info, iErr := c.Info(); iErr == nil {
-				dirSize += info.Size()
-				if oldest.IsZero() || info.ModTime().Before(oldest) {
-					oldest = info.ModTime()
-				}
-			}
-		}
-		totalBytes += dirSize
-		dirs = append(dirs, dirInfo{id: sess.Name(), path: dirPath, modTime: oldest, size: dirSize})
-	}
-
-	if totalBytes <= s.maxBytes {
-		return
-	}
-
-	// Sort oldest first
-	sort.Slice(dirs, func(i, j int) bool {
-		return dirs[i].modTime.Before(dirs[j].modTime)
-	})
-
-	for _, d := range dirs {
-		if totalBytes <= s.maxBytes {
-			break
-		}
-		if d.id == protectSessionID {
-			// Do not evict the currently active session that just wrote data
-			continue
-		}
-		_ = os.RemoveAll(d.path)
-		totalBytes -= d.size
-	}
 }

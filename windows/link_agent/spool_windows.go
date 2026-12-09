@@ -16,6 +16,5 @@ func defaultSpoolDirectory() string {
 }
 
 func ensureSecureDirectory(dir string) error {
-	// In Windows, directories created in ProgramData inherit SYSTEM and Admin access.
-	return os.MkdirAll(dir, 0o700)
+	return ensureProtectedDirectory(dir)
 }

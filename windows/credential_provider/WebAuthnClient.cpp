@@ -4,14 +4,7 @@
 namespace ligament {
 
 WebAuthnClient::WebAuthnClient() {
-    wchar_t sysDir[MAX_PATH] = { 0 };
-    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
-        std::wstring dllPath = std::wstring(sysDir) + L"\\webauthn.dll";
-        m_hWebAuthn = LoadLibraryW(dllPath.c_str());
-    }
-    if (!m_hWebAuthn) {
-        m_hWebAuthn = LoadLibraryW(L"webauthn.dll");
-    }
+    m_hWebAuthn = LoadLibraryExW(L"webauthn.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 
     if (m_hWebAuthn) {
         auto getProc = [](HMODULE h, const char* name1, const char* name2) -> FARPROC {
