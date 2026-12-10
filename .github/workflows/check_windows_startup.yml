@@ -1,0 +1,67 @@
+name: Check Windows installer startup
+
+on:
+  push:
+    branches: [call-hover-check]
+    paths: [.github/workflows/check_windows_startup.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  startup:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download the Windows acceptance artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: Ligament-2FA-Windows-MSI
+          run-id: '48513463087'
+          github-token: ${{ github.token }}
+          path: packages
+
+      - name: Extract both packages and start the desktop client
+        shell: pwsh
+        run: |
+          $desktop = Join-Path $env:RUNNER_TEMP 'LigamentDesktop'
+          $endpoint = Join-Path $env:RUNNER_TEMP 'LigamentEndpoint'
+          foreach ($package in @('Ligament-2FA', 'Ligament-Endpoint')) {
+            $msi = (Resolve-Path "packages/$package-Windows-x64.msi").Path
+            $destination = if ($package -eq 'Ligament-2FA') { $desktop } else { $endpoint }
+            $log = Join-Path $env:RUNNER_TEMP "$package-msi.log"
+            $result = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$destination`" /l*v `"$log`"" -Wait -PassThru
+            if ($result.ExitCode -ne 0) {
+              Get-Content $log -Tail 60
+              throw "$package extraction failed with code $($result.ExitCode)"
+            }
+          }
+          $exe = Get-ChildItem $desktop -Filter ligament_authenticator.exe -Recurse -File | Select-Object -First 1
+          if (!$exe) { throw 'The desktop package is missing its executable' }
+          foreach ($file in @('ligament_link_agent.exe', 'LigamentCredentialProvider.dll')) {
+            if (!(Get-ChildItem $endpoint -Filter $file -Recurse -File)) { throw "The Endpoint package is missing $file" }
+          }
+
+          New-Item 'HKCU:\Software\Ligament\2FA' -Force | Out-Null
+          New-ItemProperty 'HKCU:\Software\Ligament\2FA' -Name DebugLogsEnabled -Value 1 -PropertyType DWord -Force | Out-Null
+          $appLog = Join-Path $env:LOCALAPPDATA 'Ligament\Logs\app-debug.log'
+          $firewall = New-NetFirewallRule -DisplayName 'Ligament Windows startup check' -Program $exe.FullName -Direction Outbound -Action Block
+          $process = Start-Process -FilePath $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 500
+              $process.Refresh()
+              if ($process.HasExited) { throw "Client exited with code $($process.ExitCode)" }
+              $events = if (Test-Path $appLog) { Get-Content $appLog -Raw }
+              $ready = $process.MainWindowHandle -ne 0 -and $process.Responding -and $events -match 'app\.ui\.first_frame'
+            } until ($ready -or (Get-Date) -gt $deadline)
+            if (!$ready) { throw 'Timed out waiting for a responsive window and the first Flutter frame' }
+            if ($events -match 'flutter\.(error|widget_error)|dart\.unhandled') { throw 'Flutter logged a startup error' }
+            Write-Host "Responsive window: $($process.MainWindowTitle). The first Flutter frame rendered."
+          } finally {
+            if (Test-Path $appLog) { Get-Content $appLog -Tail 25 }
+            if (!$process.HasExited) { Stop-Process -Id $process.Id }
+            Remove-NetFirewallRule -Name $firewall.Name
+          }
