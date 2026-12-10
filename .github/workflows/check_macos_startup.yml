@@ -1,0 +1,53 @@
+name: Check macOS disk image startup
+
+on:
+  push:
+    branches: [call-hover-check]
+    paths: [.github/workflows/check_macos_startup.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  startup:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download the macOS acceptance artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: Ligament-2FA-macOS-DMG
+          run-id: '48513463087'
+          github-token: ${{ github.token }}
+          path: packages
+
+      - name: Render the first frame from the disk image
+        run: |
+          set -euo pipefail
+          mount_dir=$(mktemp -d "$RUNNER_TEMP/ligament-dmg.XXXXXXXX")
+          app_pid=
+          trap 'if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; fi; hdiutil detach "$mount_dir" >/dev/null 2>&1 || true' EXIT
+          hdiutil attach packages/Ligament-2FA-macOS.dmg -readonly -nobrowse -mountpoint "$mount_dir"
+          app="$mount_dir/Ligament 2FA.app"
+          codesign --verify --deep --strict "$app"
+          executable=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+          bundle=$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")
+          defaults write "$bundle" flutter.debug_logs_enabled -bool true
+          log="$HOME/Library/Application Support/$bundle/logs/app-debug.log"
+          "$app/Contents/MacOS/$executable" > "$RUNNER_TEMP/ligament-stdout.log" 2>&1 &
+          app_pid=$!
+          for ((attempt = 0; attempt < 45; attempt++)); do
+            if ! kill -0 "$app_pid" 2>/dev/null; then break; fi
+            if [[ -f "$log" ]] && grep -Fq 'event=app.ui.first_frame' "$log"; then
+              tail -n 25 "$log"
+              grep -Fq 'event=app.window.shown' "$log"
+              ! grep -Eq 'event=(flutter\.(error|widget_error)|dart\.unhandled)' "$log"
+              exit $?
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/ligament-stdout.log"
+          if [[ -f "$log" ]]; then tail -n 25 "$log"; fi
+          echo '::error::The first Flutter frame was not observed.'
+          exit 1
