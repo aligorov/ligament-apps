@@ -163,16 +163,6 @@ import WebRTC
     self.pushChannel?.invokeMethod("onNotificationAction", arguments: event)
     completionHandler()
   }
-
-  override func applicationDidEnterBackground(_ application: UIApplication) {
-    super.applicationDidEnterBackground(application)
-    LigamentCallKitManager.shared.onEnterBackground()
-  }
-
-  override func applicationWillEnterForeground(_ application: UIApplication) {
-    super.applicationWillEnterForeground(application)
-    LigamentCallKitManager.shared.onEnterForeground()
-  }
 }
 
 // MARK: - Native Apple CallKit Manager
