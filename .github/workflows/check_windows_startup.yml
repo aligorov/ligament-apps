@@ -54,14 +54,17 @@ jobs:
               Start-Sleep -Milliseconds 500
               $process.Refresh()
               if ($process.HasExited) { throw "Client exited with code $($process.ExitCode)" }
-              $events = if (Test-Path $appLog) { Get-Content $appLog -Raw }
+              $events = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
               $ready = $process.MainWindowHandle -ne 0 -and $process.Responding -and $events -match 'app\.ui\.first_frame'
             } until ($ready -or (Get-Date) -gt $deadline)
             if (!$ready) { throw 'Timed out waiting for a responsive window and the first Flutter frame' }
             if ($events -match 'flutter\.(error|widget_error)|dart\.unhandled') { throw 'Flutter logged a startup error' }
             Write-Host "Responsive window: $($process.MainWindowTitle). The first Flutter frame rendered."
           } finally {
-            if (Test-Path $appLog) { Get-Content $appLog -Tail 25 }
-            if (!$process.HasExited) { Stop-Process -Id $process.Id }
+            if (!$process.HasExited) {
+              Stop-Process -Id $process.Id
+              $null = $process.WaitForExit(3000)
+            }
+            Get-Content $appLog -Tail 25 -ErrorAction SilentlyContinue
             Remove-NetFirewallRule -Name $firewall.Name
           }
