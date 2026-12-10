@@ -75,6 +75,13 @@ cat << 'EOF' > "${TARBALL_STAGING}/ligament-authenticator/README.txt"
 Ligament Authenticator for Linux
 ================================
 
+Для запуска нужна графическая сессия пользователя с работающим Secret Service
+и разблокированным хранилищем (например, GNOME Keyring).
+Установите библиотеки GTK 3, libsecret, Ayatana AppIndicator 3 и PulseAudio,
+а также плагины GStreamer Base и Good. В Debian/Ubuntu плагины называются
+gstreamer1.0-plugins-base и gstreamer1.0-plugins-good, в Fedora/RHEL —
+gstreamer1-plugins-base и gstreamer1-plugins-good.
+
 Установка:
   1. Для установки в систему (/opt и меню приложений):
      sudo ./install.sh

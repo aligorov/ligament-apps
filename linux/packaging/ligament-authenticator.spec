@@ -10,7 +10,12 @@ AutoReqProv:    no
 Requires:       gtk3 >= 3.22
 Requires:       glib2 >= 2.58
 Requires:       libsecret >= 0.18
+Requires:       libayatana-appindicator3.so.1()(64bit)
+Requires:       libpulse-simple.so.0()(64bit)
 Requires:       xdotool
+Requires:       gstreamer1
+Requires:       gstreamer1-plugins-base
+Requires:       gstreamer1-plugins-good
 
 %description
 Ligament Authenticator is an enterprise cross-platform Two-Factor Authentication client.
