@@ -1,7 +1,10 @@
+import 'dart:ui' show PointerDeviceKind;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ligament_authenticator/services/call_session_manager.dart';
+import 'package:ligament_authenticator/widgets/app_overlay_host.dart';
 import 'package:ligament_authenticator/widgets/global_call_overlay.dart';
 
 void main() {
@@ -34,6 +37,70 @@ void main() {
 
     tearDown(() {
       manager.endCall();
+    });
+
+    testWidgets('App overlay shows and dismisses call tooltips on mouse hover',
+        (tester) async {
+      var backgroundTaps = 0;
+      final background = find.text('Background action');
+      await tester.pumpWidget(MaterialApp(
+        builder: (_, child) => AppOverlayHost(child: child!),
+        home: Scaffold(
+          body: Center(
+            child: TextButton(
+              onPressed: () => backgroundTaps++,
+              child: const Text('Background action'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(background);
+      expect(backgroundTaps, 1);
+
+      manager.startCall(
+        chatId: 'hover-call',
+        targetUserId: 'peer-42',
+        chatTitle: 'Алексей',
+        isVideo: false,
+      );
+      manager.handleRinging();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      final awayFromControls = tester.getCenter(background);
+      await mouse.addPointer(location: awayFromControls);
+      for (final label in [
+        'Свернуть в мини-окно (PiP)',
+        'Открыть чат',
+        'Завершить вызов',
+      ]) {
+        await mouse.moveTo(tester.getCenter(find.byTooltip(label)));
+        await tester.pump(const Duration(milliseconds: 650));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text(label), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        await mouse.moveTo(awayFromControls);
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text(label), findsNothing);
+      }
+      await mouse.removePointer();
+
+      await tester.tap(find.byTooltip('Свернуть в мини-окно (PiP)'));
+      await tester.pump();
+      expect(manager.displayMode, CallDisplayMode.pip);
+      await tester.tap(background);
+      expect(backgroundTaps, 2);
+
+      manager.endCall();
+      await tester.pump();
+      expect(manager.displayMode, CallDisplayMode.hidden);
+      await tester.tap(background);
+      expect(backgroundTaps, 3);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('Ringing state: renders top-bar "Завершить" button and bottom hangup button',

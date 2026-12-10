@@ -26,8 +26,8 @@ import 'screens/splash_screen.dart';
 import 'screens/chat_screen.dart';
 import 'screens/ticket_screen.dart';
 import 'app_version.dart';
+import 'widgets/app_overlay_host.dart';
 import 'widgets/debug_action_scope.dart';
-import 'widgets/global_call_overlay.dart';
 
 Future<bool> _tryForwardAutoshareToRunningInstance(String sessionId) async {
   try {
@@ -636,13 +636,8 @@ class _LigamentAppState extends State<LigamentApp>
     return MaterialApp(
       navigatorKey: LigamentApp.navigatorKey,
       navigatorObservers: [_debugNavigation],
-      builder: (context, child) => Stack(
-        children: [
-          DebugActionScope(
-            child: child ?? const SizedBox.shrink(),
-          ),
-          const GlobalCallOverlayWidget(),
-        ],
+      builder: (context, child) => AppOverlayHost(
+        child: DebugActionScope(child: child ?? const SizedBox.shrink()),
       ),
       title: 'Ligament 2FA Authenticator',
       locale: auth.locale,
