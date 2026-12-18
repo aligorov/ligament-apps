@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,7 +31,10 @@ void main() {
   });
 
   test('kAppVersion fallback is set to current release', () {
-    expect(kAppVersion, '1.1.231+257');
+    final release = File('pubspec.yaml')
+        .readAsLinesSync()
+        .singleWhere((line) => line.startsWith('version: '));
+    expect(kAppVersion, release.substring('version: '.length).trim());
   });
 
   testWidgets('AppUpdateDialog renders versions and launches download url',

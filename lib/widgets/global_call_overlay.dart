@@ -84,6 +84,10 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
     if (_call.recordingPending) {
       return _call.isRecorded ? 'Останавливаем аудиозапись…' : 'Запрашиваем аудиозапись…';
     }
+    final issue = _call.recordingIssue;
+    if (issue != null && !(_call.recordingFailed && _call.isRecorded)) {
+      return _call.isRecorded ? 'Ваш звук не передаётся. ${issue.message}' : issue.message;
+    }
     if (_call.recordingFailed) {
       return _call.isRecorded
           ? 'Не удалось подтвердить остановку. Запись может продолжаться.'
@@ -92,6 +96,9 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
     return switch (_call.recordingAudio) {
       RecordingAudio.off => '',
       RecordingAudio.connecting => 'Запись звонка · подключение…',
+      RecordingAudio.sending || RecordingAudio.unconfirmed when _call.isMuted =>
+        'Запись звонка · микрофон выключен',
+      RecordingAudio.unconfirmed => 'Запись звонка · передача звука не подтверждена',
       RecordingAudio.sending => 'Запись звонка · звук передаётся',
       RecordingAudio.retrying => 'Запись звонка · восстанавливаем связь…',
       RecordingAudio.unavailable => 'Запись звонка · ваш звук не передаётся',
@@ -507,7 +514,7 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
                                   : null,
                               icon: Icon(_call.isRecorded ? Icons.stop_circle : Icons.fiber_manual_record),
                               tooltip: _call.isRecorded ? 'Остановить аудиозапись' : 'Записать звук разговора',
-                              onPressed: _call.recordingPending ? null : _call.toggleRecording,
+                              onPressed: _call.canToggleRecording ? _call.toggleRecording : null,
                             ),
                             const SizedBox(width: 12),
                           ],
@@ -685,7 +692,7 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
                                             borderRadius: BorderRadius.circular(4),
                                           ),
                                           child: Text(
-                                            _call.recordingFailed || _call.recordingAudio == RecordingAudio.unavailable
+                                            _call.recordingFailed || _call.recordingIssue != null || _call.recordingAudio == RecordingAudio.unavailable
                                                 ? 'REC !'
                                                 : _call.recordingAudio == RecordingAudio.sending ? 'REC' : 'REC…',
                                             style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: theme.colorScheme.onError),

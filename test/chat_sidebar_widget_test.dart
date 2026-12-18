@@ -16,6 +16,29 @@ const _newContact = ValueKey('chat-search-contact-elena_new');
 const _contactTitle = 'Елена Артёмова Отдел корпоративных коммуникаций';
 
 void main() {
+  testWidgets('meeting creation follows server access and fits narrow screens',
+      (tester) async {
+    final api = await _pumpChat(tester, width: 360);
+    const action = 'Создать видеовстречу';
+    final menu = find.byTooltip('Действия со списком диалогов');
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    expect(find.text(action), findsNothing);
+    api.allowMeeting = true;
+    await tester.tap(find.text('Обновить'));
+    await tester.pumpAndSettle();
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(action));
+    await tester.pumpAndSettle();
+    expect(find.text('Тема встречи'), findsOneWidget);
+    expect(find.textContaining('До 30 участников'), findsOneWidget);
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+    expect(find.text('Тема встречи'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('wide sidebar uses available space and search spans filters',
       (tester) async {
     final api = await _pumpChat(tester, width: 1440);
@@ -175,6 +198,11 @@ Future<_SidebarApi> _pumpChat(WidgetTester tester,
 
 class _SidebarApi extends ApiClient {
   _SidebarApi() : super(baseUrl: '');
+
+  bool allowMeeting = false;
+
+  @override
+  Future<bool> meetingsEnabled() async => allowMeeting;
 
   final openedDialogs = <String>[];
   final openedTopics = <(String, int)>[];

@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../api/client.dart';
 import '../models/chat_models.dart';
+import '../models/meeting.dart';
 import '../services/auth_state.dart';
 import '../services/chat_service.dart';
 import '../services/call_session_manager.dart';
@@ -62,6 +63,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _showScrollToBottom = false;
   bool _showEmojiBar = false;
   bool _isUploading = false;
+  bool _openingMeeting = false;
+  ApiClient? _meetingAccount;
   bool _loadingChatContacts = false;
   String? _openingContact;
   String _searchQuery = '';
@@ -91,6 +94,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _chatService.setForegroundState(true);
         _chatService.connectWebSocket(auth.api!);
         _loadChatContacts(auth.api!);
+        unawaited(_loadMeetingAccess(auth.api!));
         _chatService.loadChats(auth.api!).then((_) {
           if (mounted && _selectedChat == null && _chatService.chats.isNotEmpty) {
             final isWide = MediaQuery.sizeOf(context).width >= _wideChatBreakpoint;
@@ -764,6 +768,85 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _loadMeetingAccess(ApiClient api) async {
+    var enabled = false;
+    try {
+      enabled = await api.meetingsEnabled();
+    } catch (_) {
+      // Older Core builds may not advertise conferences.
+    }
+    if (mounted && context.read<AuthState>().api == api) {
+      setState(() => _meetingAccount = enabled ? api : null);
+    }
+  }
+
+  bool get _canCreateMeeting =>
+      _meetingAccount != null && context.read<AuthState>().api == _meetingAccount;
+
+  Future<void> _openMeeting({Uri? link}) async {
+    final api = context.read<AuthState>().api;
+    if (api == null || _openingMeeting || (link == null && !_canCreateMeeting)) return;
+    setState(() => _openingMeeting = true);
+    try {
+      final MeetingLaunch launch;
+      if (link == null) {
+        var title = _selectedChat?.title.trim() ?? '';
+        if (title.isEmpty) title = 'Видеовстреча';
+        final topic = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Видеовстреча'),
+            scrollable: true,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextFormField(
+                  initialValue: title,
+                  decoration: const InputDecoration(labelText: 'Тема встречи'),
+                  maxLength: 100,
+                  autofocus: true,
+                  onChanged: (value) => title = value,
+                ),
+                const Text('До 30 участников. Встреча откроется в браузере. '
+                    'Ссылку для гостей можно скопировать после входа.'),
+              ],
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+              FilledButton(
+                onPressed: () {
+                  if (title.trim().isNotEmpty) Navigator.pop(ctx, title.trim());
+                },
+                child: const Text('Создать'),
+              ),
+            ],
+          ),
+        );
+        if (topic == null || !mounted || context.read<AuthState>().api != api) return;
+        launch = await api.createMeeting(topic, generateUuidV4());
+      } else {
+        launch = await api.joinMeeting(link);
+      }
+      if (!mounted || context.read<AuthState>().api != api) return;
+      if (!await launchUrl(launch.browserUri, mode: LaunchMode.externalApplication)) {
+        throw const FormatException('Browser unavailable');
+      }
+    } catch (error) {
+      if (!mounted) return;
+      final message = switch (error) {
+        ApiException(statusCode: 401) => 'Войдите в Ligament заново',
+        ApiException(statusCode: 403) => 'Доступ к видеовстречам ограничен',
+        ApiException(statusCode: 404 || 410) => 'Встреча недоступна или ссылка истекла',
+        ApiException(statusCode: 429) => 'Повторите попытку через несколько секунд',
+        _ => 'Не удалось открыть видеовстречу. Проверьте подключение и браузер.',
+      };
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    } finally {
+      if (mounted) setState(() => _openingMeeting = false);
+    }
+  }
+
   Widget _buildChatActionsMenu({bool callsInMenu = false}) {
     return PopupMenuButton<VoidCallback>(
       tooltip: 'Действия с чатом',
@@ -779,6 +862,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             child: const Text('Видеозвонок'),
           ),
         ],
+        if (_canCreateMeeting)
+          PopupMenuItem(
+            value: () => _openMeeting(),
+            enabled: !_openingMeeting,
+            child: const Text('Создать видеовстречу'),
+          ),
         PopupMenuItem(
           value: _showMediaSettingsDialog,
           child: const Text('Настройки камеры/микрофона'),
@@ -912,17 +1001,30 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             icon: const Icon(Icons.more_vert, size: 20),
             tooltip: 'Действия со списком диалогов',
             onSelected: (val) {
-              if (val == 'settings') {
+              if (val == 'meeting') {
+                _openMeeting();
+              } else if (val == 'settings') {
                 _showChatSettingsDialog();
               } else if (val == 'refresh') {
                 final api = context.read<AuthState>().api;
                 if (api == null) return;
                 _chatService.loadChats(api);
                 _loadChatContacts(api);
+                unawaited(_loadMeetingAccess(api));
               }
             },
-            itemBuilder: (ctx) => const [
-              PopupMenuItem(
+            itemBuilder: (ctx) => [
+              if (_canCreateMeeting)
+                const PopupMenuItem(
+                  value: 'meeting',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.groups_outlined, size: 18),
+                    title: Text('Создать видеовстречу'),
+                  ),
+                ),
+              const PopupMenuItem(
                 value: 'refresh',
                 child: ListTile(
                   dense: true,
@@ -931,7 +1033,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   title: Text('Обновить'),
                 ),
               ),
-              PopupMenuItem(
+              const PopupMenuItem(
                 value: 'settings',
                 child: ListTile(
                   dense: true,
@@ -1620,7 +1722,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     children: msg.getSpans(
                       context,
                       onLinkTap: (url) async {
+                        if (!mounted) return;
                         final uri = Uri.tryParse(url);
+                        final base = Uri.tryParse(context.read<AuthState>().api?.baseUrl ?? '');
+                        if (base != null && uri != null && MeetingLaunch.accepts(base, uri)) {
+                          await _openMeeting(link: uri);
+                          return;
+                        }
                         if (uri != null && await canLaunchUrl(uri)) {
                           await launchUrl(uri, mode: LaunchMode.externalApplication);
                         }

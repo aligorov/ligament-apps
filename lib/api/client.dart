@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import '../app_version.dart';
 import '../models/call_recording.dart';
+import '../models/meeting.dart';
 import '../models/link_enrollment_credential.dart';
 import '../services/debug_log_service.dart';
 
@@ -79,6 +80,11 @@ class ApiClient {
     'connect',
     'end',
     'chat',
+    'calls',
+    'record',
+    'offer',
+    'conferences',
+    'identity',
     'messages',
     'queue',
     'categories',
@@ -1052,16 +1058,73 @@ class ApiClient {
     throw ApiException(res.statusCode, 'presence_update_failed');
   }
 
+  // Neither the meeting key nor device credentials may follow a redirect.
+  Future<http.Response> _meetingRequest(String method, String url,
+      {String? key, String? body}) {
+    return _request(method, url, (headers) async {
+      final request = http.Request(method, Uri.parse(url))
+        ..followRedirects = false
+        ..headers.addAll(headers);
+      if (body != null) request.body = body;
+      return http.Response.fromStream(await request.send());
+    }, headers: {..._headers(), if (key != null) 'X-Meeting-Key': key}, body: body);
+  }
+
+  Future<bool> meetingsEnabled() async {
+    final response = await _meetingRequest('GET', _cleanUrl('/apps/chat/api/v1/config'));
+    if (response.statusCode != 200) return false;
+    return _decodeJsonMap(response.bodyBytes)['meetings_enabled'] == true;
+  }
+
+  Future<MeetingLaunch> createMeeting(String title, String requestId) async {
+    final response = await _meetingRequest(
+      'POST', _cleanUrl('/apps/chat/api/v1/conferences'),
+      body: jsonEncode({'title': title.trim(), 'request_id': requestId}),
+    );
+    if (response.statusCode != 200) {
+      throw ApiException(response.statusCode, 'meeting_create_failed');
+    }
+    return MeetingLaunch.fromJson(
+      Uri.parse(baseUrl), _decodeJsonMap(response.bodyBytes),
+    );
+  }
+
+  Future<MeetingLaunch> joinMeeting(Uri link) async {
+    final base = Uri.parse(baseUrl);
+    if (!MeetingLaunch.accepts(base, link)) {
+      throw const FormatException('Invalid meeting invitation');
+    }
+    final id = link.pathSegments.last;
+    final response = await _meetingRequest(
+      'GET', _cleanUrl('/apps/chat/api/v1/conferences/$id/identity'),
+      key: link.fragment,
+    );
+    if (response.statusCode != 200) {
+      throw ApiException(response.statusCode, 'meeting_join_failed');
+    }
+    return MeetingLaunch.fromJson(
+      base, _decodeJsonMap(response.bodyBytes), expected: link,
+    );
+  }
+
+  ApiException _recordingError(http.Response response, String fallback) {
+    final reason = response.bodyBytes.length <= 64 * 1024
+        ? DebugLogService.protocolLabel(_decodeJsonMap(response.bodyBytes)['error'])
+        : 'unknown';
+    return ApiException(response.statusCode, reason == 'unknown' ? fallback : reason);
+  }
+
   Future<CallRecordingState> readCallRecording(String callId) async {
     final res = await _get(
       _cleanUrl('/apps/chat/api/v1/calls/${Uri.encodeComponent(callId)}/record'),
       headers: _headers(),
     );
-    if ([401, 403, 404].contains(res.statusCode)) {
-      return CallRecordingState(callId, false);
-    }
     if (res.statusCode != 200) {
-      throw ApiException(res.statusCode, 'read_call_recording_failed');
+      final error = _recordingError(res, 'read_call_recording_failed');
+      if (res.statusCode == 404 && error.code == 'call_not_found') {
+        return CallRecordingState(callId, false);
+      }
+      throw error;
     }
     return CallRecordingState.fromJson(
       jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>,
@@ -1088,7 +1151,7 @@ class ApiClient {
         requestedCall: callId,
       );
     }
-    throw ApiException(res.statusCode, 'toggle_call_recording_failed');
+    throw _recordingError(res, 'toggle_call_recording_failed');
   }
 
   /// Ligament Chat: отправка WebRTC SDP Offer для записи аудио звонка в Recorder
@@ -1103,7 +1166,7 @@ class ApiClient {
       final sdp = answer['sdp'];
       if (sdp is String && sdp.trim().isNotEmpty) return sdp;
     }
-    throw ApiException(res.statusCode, 'send_call_record_offer_failed');
+    throw _recordingError(res, 'send_call_record_offer_failed');
   }
 
   /// Ligament Chat: создание чата (direct, group, forum)
