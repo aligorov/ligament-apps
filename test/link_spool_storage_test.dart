@@ -1,9 +1,12 @@
+import 'dart:convert';
 import 'dart:io';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ligament_authenticator/services/link_spool_storage.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
   late Directory tempDir;
   late LinkSpoolStorage spool;
@@ -23,7 +26,8 @@ void main() {
     }
   });
 
-  test('writes batch atomically and lists pending in sequential order', () async {
+  test('writes batch atomically and lists pending in sequential order',
+      () async {
     expect(await spool.hasPending(), isFalse);
     expect(spool.currentSpoolBytes, 0);
 
@@ -54,7 +58,9 @@ void main() {
     expect(await spool.hasPending(), isFalse);
   });
 
-  test('enforces maxSpoolBytes quota and throws LinkSpoolQuotaExceededException', () async {
+  test(
+      'enforces maxSpoolBytes quota and throws LinkSpoolQuotaExceededException',
+      () async {
     final largePayload = {'data': 'X' * 6000};
     await spool.writeBatch(1, largePayload);
 
@@ -81,7 +87,7 @@ void main() {
     final decrypted = await spool.readBatch(files.first);
     expect(decrypted?['secret'], sensitiveText);
 
-    // 3. Modifying a byte in the encrypted spool triggers HMAC failure and returns null
+    // 3. Modifying a byte invalidates the authentication tag.
     final tamperedBytes = List<int>.from(rawBytes);
     tamperedBytes[tamperedBytes.length - 1] ^= 0x01; // flip a bit
     await files.first.writeAsBytes(tamperedBytes);
@@ -90,7 +96,8 @@ void main() {
     expect(tamperedResult, isNull);
   });
 
-  test('purgeOrphanedSpools deletes directories older than threshold', () async {
+  test('purgeOrphanedSpools deletes directories older than threshold',
+      () async {
     final baseDir = await Directory.systemTemp.createTemp('spool_reaper_base_');
     try {
       final oldDir = Directory('${baseDir.path}/old_session')..createSync();
@@ -111,13 +118,13 @@ void main() {
     }
   });
 
-  test('session key persists in directory and survives host crash/restart', () async {
+  test('session key stays in the OS vault and survives host restart', () async {
     const originalText = 'RECOVERED_AFTER_CRASH_OR_REBOOT';
     await spool.writeBatch(1, {'message': originalText});
 
     final keyFile = File('${tempDir.path}/.session.key');
-    expect(keyFile.existsSync(), isTrue);
-    expect(keyFile.lengthSync(), 32);
+    expect(keyFile.existsSync(), isFalse);
+    expect(await const FlutterSecureStorage().readAll(), hasLength(1));
 
     // Simulate process termination and new instance launching against existing spool dir
     final restartedSpool = LinkSpoolStorage(
@@ -126,17 +133,58 @@ void main() {
       maxSpoolBytes: 10 * 1024,
     );
 
-    // Key was reloaded from file, not newly generated
-    expect(restartedSpool.sessionKey, spool.sessionKey);
-
     final pending = await restartedSpool.getPendingBatches();
     expect(pending.length, 1);
 
     final decrypted = await restartedSpool.readBatch(pending.first);
     expect(decrypted?['message'], originalText);
+    await restartedSpool.removeBatch(pending.first);
+    await restartedSpool.releaseConfirmedKey();
+    expect(await const FlutterSecureStorage().readAll(), isEmpty);
   });
 
-  test('disk safety floor prevents spool writes when free disk space is low', () async {
+  test('migrates the key of an old pending batch before reading it', () async {
+    final legacyKey = File('${tempDir.path}/.session.key');
+    await legacyKey.writeAsBytes(List.generate(32, (index) => index));
+    final file = File('${tempDir.path}/batch_00000007.spool');
+    // Created by the previous client's writer with a synthetic key.
+    await file.writeAsBytes(base64Decode(
+        'ZRmzXw4KDEDAn2MKjoRSKFYMar24UeCwLa/8HMxk0m1k/2YNEGomgHndIvekblIzorJOmdEQ4M+x1/a6oDnRXCVLem6q8Kdyfw=='));
+    final before = await file.readAsBytes();
+    expect(await spool.hasPending(), isTrue);
+    expect(await legacyKey.exists(), isFalse);
+    expect(await file.readAsBytes(), before);
+    final restarted =
+        LinkSpoolStorage(sessionId: spool.sessionId, storageDir: tempDir);
+    expect(await restarted.readBatch(file), {'text': 'legacy fixture'});
+  });
+
+  test('missing OS key never causes a replacement key over pending data',
+      () async {
+    await spool.writeBatch(1, {'text': 'pending'});
+    final file = (await spool.getPendingBatches()).single;
+    FlutterSecureStorage.setMockInitialValues({});
+    final restarted =
+        LinkSpoolStorage(sessionId: spool.sessionId, storageDir: tempDir);
+    await expectLater(restarted.writeBatch(2, {'text': 'new'}),
+        throwsA(isA<FileSystemException>()));
+    expect(await const FlutterSecureStorage().readAll(), isEmpty);
+    expect(await file.exists(), isTrue);
+  });
+
+  test('AES-GCM ties each batch to its original file name and session',
+      () async {
+    await spool.writeBatch(1, {'text': 'pending'});
+    final file = (await spool.getPendingBatches()).single;
+    expect((await file.readAsBytes()).take(5), [76, 82, 83, 80, 2]);
+    final other = LinkSpoolStorage(sessionId: 'different', storageDir: tempDir);
+    expect(await other.readBatch(file), isNull);
+    final renamed = await file.rename('${tempDir.path}/batch_00000002.spool');
+    expect(await spool.readBatch(renamed), isNull);
+  });
+
+  test('disk safety floor prevents spool writes when free disk space is low',
+      () async {
     final floorDir = Directory('${tempDir.path}/floor');
     final floorSpool = LinkSpoolStorage(
       sessionId: 'floor-session',

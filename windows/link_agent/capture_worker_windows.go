@@ -5,14 +5,15 @@ package linkagent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
-	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -23,26 +24,20 @@ var (
 	user32 = windows.NewLazySystemDLL("user32.dll")
 	gdi32  = windows.NewLazySystemDLL("gdi32.dll")
 
-	procGetDC                     = user32.NewProc("GetDC")
-	procReleaseDC                 = user32.NewProc("ReleaseDC")
-	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
-	procGetForegroundWindow       = user32.NewProc("GetForegroundWindow")
-	procGetWindowTextW            = user32.NewProc("GetWindowTextW")
-	procGetWindowThreadProcessId  = user32.NewProc("GetWindowThreadProcessId")
-	procGetLastInputInfo          = user32.NewProc("GetLastInputInfo")
-	procOpenInputDesktop          = user32.NewProc("OpenInputDesktop")
-	procSetThreadDesktop          = user32.NewProc("SetThreadDesktop")
-	procCloseDesktop              = user32.NewProc("CloseDesktop")
-	procSetProcessDPIAware        = user32.NewProc("SetProcessDPIAware")
-	procCreateCompatibleDC        = gdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC                  = gdi32.NewProc("DeleteDC")
-	procCreateDIBSection          = gdi32.NewProc("CreateDIBSection")
-	procSelectObject              = gdi32.NewProc("SelectObject")
-	procDeleteObject              = gdi32.NewProc("DeleteObject")
-	procBitBlt                    = gdi32.NewProc("BitBlt")
-	procSetPriorityClass          = kernel32.NewProc("SetPriorityClass")
-	procSetNamedPipeHandleState   = kernel32.NewProc("SetNamedPipeHandleState")
-	procGetTickCount64            = kernel32.NewProc("GetTickCount64")
+	procGetDC                   = user32.NewProc("GetDC")
+	procReleaseDC               = user32.NewProc("ReleaseDC")
+	procGetSystemMetrics        = user32.NewProc("GetSystemMetrics")
+	procGetLastInputInfo        = user32.NewProc("GetLastInputInfo")
+	procSetProcessDPIAware      = user32.NewProc("SetProcessDPIAware")
+	procCreateCompatibleDC      = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC                = gdi32.NewProc("DeleteDC")
+	procCreateDIBSection        = gdi32.NewProc("CreateDIBSection")
+	procSelectObject            = gdi32.NewProc("SelectObject")
+	procDeleteObject            = gdi32.NewProc("DeleteObject")
+	procBitBlt                  = gdi32.NewProc("BitBlt")
+	procSetPriorityClass        = kernel32.NewProc("SetPriorityClass")
+	procSetNamedPipeHandleState = kernel32.NewProc("SetNamedPipeHandleState")
+	procGetTickCount64          = kernel32.NewProc("GetTickCount64")
 )
 
 const (
@@ -80,7 +75,7 @@ type bitmapInfo struct {
 }
 
 // RunCaptureWorker runs the headless screen capture loop inside a user RDP/WTS session.
-func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, targetFPS float64, quality int) error {
+func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, targetFPS float64, quality int, options ...CaptureWorkerOptions) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -136,8 +131,36 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 		_, _, _ = procSetNamedPipeHandleState.Call(uintptr(pipeHandle), uintptr(unsafe.Pointer(&mode)), 0, 0)
 	}
 
-	var prevHash uint64
-	var prevWinTitle, prevProcName string
+	if len(options) > 0 && options[0].ShowIndicator {
+		workerCtx, cancel := context.WithDeadline(ctx, options[0].ExpiresAt)
+		defer cancel()
+		var userStopped atomic.Bool
+		stopIndicator, err := showRecordingIndicator(workerCtx, options[0], func() {
+			userStopped.Store(true)
+			cancel()
+		})
+		if err != nil {
+			_ = writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: "indicator_unavailable", OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
+			return err
+		}
+		defer stopIndicator()
+		defer func() {
+			if userStopped.Load() {
+				_ = writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: "user_stopped", OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
+			}
+		}()
+		ctx = workerCtx
+	}
+
+	var prevHash [sha256.Size]byte
+	var missing bool
+	markGap := func() error {
+		if missing {
+			return nil
+		}
+		missing = true
+		return writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: "capture_unavailable", OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
+	}
 	var seq int64
 	lastHeartbeat := time.Now()
 
@@ -156,24 +179,53 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 		idleSeconds := queryUserIdleSeconds()
 		if idleSeconds > 10.0 {
 			// Idle mode: capture only 1 frame every 10 seconds
-			time.Sleep(time.Duration(10.0-1.0/targetFPS) * time.Second)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(10.0-1.0/targetFPS) * time.Second):
+			}
 		}
 
-		// Switch to active desktop (handles transitions between default and Winlogon)
-		switchInputDesktopSafe()
+		if len(options) > 0 && options[0].ShowIndicator {
+			expected := WTSSession{SessionID: sessionID, Username: options[0].Username, Domain: options[0].Domain, LogonTime: options[0].LogonTime}
+			sessions, err := EnumerateAllWTSSessions()
+			valid := false
+			if err == nil {
+				for _, session := range sessions {
+					if consoleSessionMatches(expected, session) {
+						valid = true
+						break
+					}
+				}
+			}
+			if !valid {
+				_ = writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: "session_inactive", OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
+				return errors.New("console recording: active user changed")
+			}
+		}
 
-		img, w, h, err := captureScreenGDI()
-		if err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		// Stay on the authorized user's desktop. Never switch to Winlogon.
+		if locked, _ := queryWTSSessionLockAndLogon(sessionID); locked {
+			if err := markGap(); err != nil {
+				return err
+			}
 			continue
 		}
 
-		currentHash := ComputeDHash64(img)
-		winTitle, procName := queryForegroundWindowDetails()
+		img, w, h, err := captureScreenGDI()
+		if err != nil {
+			if err := markGap(); err != nil {
+				return err
+			}
+			continue
+		}
 
-		contentChanged := seq == 0 || DHashDistance(currentHash, prevHash) > 0
-		windowChanged := winTitle != prevWinTitle || procName != prevProcName
-
-		if !contentChanged && !windowChanged {
+		currentHash := sha256.Sum256(img.Pix)
+		if seq > 0 && !missing && currentHash == prevHash {
 			// Screen is identical. Send heartbeat every 5 seconds to keep pipe alive.
 			if time.Since(lastHeartbeat) > 5*time.Second {
 				_ = writeWorkerMessage(pipeHandle, map[string]any{"type": WorkerMsgHeartbeat, "ts": time.Now().UnixMilli()})
@@ -184,7 +236,10 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 
 		// Content changed: encode to JPEG
 		var jpegBuf bytes.Buffer
-		if err := jpeg.Encode(&jpegBuf, img, &jpeg.Options{Quality: quality}); err != nil {
+		if err := jpeg.Encode(&jpegBuf, img, &jpeg.Options{Quality: quality}); err != nil || jpegBuf.Len() > 8<<20 {
+			if err := markGap(); err != nil {
+				return err
+			}
 			continue
 		}
 
@@ -197,8 +252,6 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 			Codec:         "jpeg",
 			PayloadBase64: base64.StdEncoding.EncodeToString(jpegBuf.Bytes()),
 			CapturedAt:    time.Now().UTC().Format(time.RFC3339Nano),
-			WindowTitle:   winTitle,
-			ProcessName:   procName,
 		}
 
 		if err := writeWorkerMessage(pipeHandle, msg); err != nil {
@@ -206,31 +259,8 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 		}
 
 		prevHash = currentHash
-		prevWinTitle = winTitle
-		prevProcName = procName
+		missing = false
 		lastHeartbeat = time.Now()
-	}
-}
-
-var activeInputDesk windows.Handle
-
-func switchInputDesktopSafe() {
-	if procOpenInputDesktop.Find() != nil || procSetThreadDesktop.Find() != nil {
-		return
-	}
-	r, _, _ := procOpenInputDesktop.Call(0, 0, uintptr(windows.GENERIC_ALL))
-	if r == 0 {
-		return
-	}
-	hDesk := windows.Handle(r)
-	ret, _, _ := procSetThreadDesktop.Call(uintptr(hDesk))
-	if ret != 0 {
-		if activeInputDesk != 0 && procCloseDesktop.Find() == nil {
-			_, _, _ = procCloseDesktop.Call(uintptr(activeInputDesk))
-		}
-		activeInputDesk = hDesk
-	} else if procCloseDesktop.Find() == nil {
-		_, _, _ = procCloseDesktop.Call(uintptr(hDesk))
 	}
 }
 
@@ -247,42 +277,6 @@ func queryUserIdleSeconds() float64 {
 	tick, _, _ := procGetTickCount64.Call()
 	diff := uint64(tick) - uint64(info.dwTime)
 	return float64(diff) / 1000.0
-}
-
-func queryForegroundWindowDetails() (string, string) {
-	if procGetForegroundWindow.Find() != nil {
-		return "", ""
-	}
-	hwnd, _, _ := procGetForegroundWindow.Call()
-	if hwnd == 0 {
-		return "", ""
-	}
-
-	// Window title
-	var titleBuf [256]uint16
-	procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&titleBuf[0])), 256)
-	title := windows.UTF16ToString(titleBuf[:])
-
-	// Process name
-	var pid uint32
-	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-	if pid == 0 {
-		return title, ""
-	}
-
-	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return title, ""
-	}
-	defer windows.CloseHandle(hProc)
-
-	var exeBuf [windows.MAX_PATH]uint16
-	exeLen := uint32(windows.MAX_PATH)
-	if err := windows.QueryFullProcessImageName(hProc, 0, &exeBuf[0], &exeLen); err == nil && exeLen > 0 {
-		fullPath := windows.UTF16ToString(exeBuf[:exeLen])
-		return title, filepath.Base(fullPath)
-	}
-	return title, ""
 }
 
 func captureScreenGDI() (*image.RGBA, int, int, error) {

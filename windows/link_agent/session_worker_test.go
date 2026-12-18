@@ -541,20 +541,25 @@ func (l *dynamicFakeLauncher) Launch(ctx context.Context, offer SessionOffer, fr
 	return p, err
 }
 
-func TestUpdateOfferEpoch(t *testing.T) {
+func TestSessionWorkerRestartRequestsRecorderPolicy(t *testing.T) {
 	initial := []byte(`{"type":"session_offer","payload":{"session_id":"test","recording":{"epoch":1,"enabled":true}}}`)
-	updated := updateOfferEpoch(initial, 2)
+	updated := markRecorderRestart(initial)
 	var env struct {
 		Payload struct {
 			Recording struct {
-				Epoch int `json:"epoch"`
+				Epoch   int  `json:"epoch"`
+				Refresh bool `json:"refresh_policy"`
 			} `json:"recording"`
 		} `json:"payload"`
 	}
 	if err := json.Unmarshal(updated, &env); err != nil {
 		t.Fatal(err)
 	}
-	if env.Payload.Recording.Epoch != 2 {
-		t.Fatalf("expected epoch 2, got %d", env.Payload.Recording.Epoch)
+	if env.Payload.Recording.Epoch != 1 || !env.Payload.Recording.Refresh {
+		t.Fatalf("worker invented a recording epoch: %s", updated)
+	}
+	disabled := []byte(`{"payload":{"recording":{"enabled":false}}}`)
+	if string(markRecorderRestart(disabled)) != string(disabled) {
+		t.Fatal("recovery enabled a disabled recorder")
 	}
 }

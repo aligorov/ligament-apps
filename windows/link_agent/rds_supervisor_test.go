@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+	"os"
 	"sync"
 	"testing"
 )
 
 func TestRDSSupervisor_Lifecycle(t *testing.T) {
-	tempDir := filepath.Join(t.TempDir(), "Ligament", "spool")
+	tempDir, err := os.MkdirTemp("", "rds_super_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
 
 	var sentMessagesMu sync.Mutex
 	var sentMessages []map[string]any
@@ -73,6 +77,10 @@ func TestRDSSupervisor_Lifecycle(t *testing.T) {
 
 	// 2. Mock recorder server
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/complete" {
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(BatchACK{Status: "ok"})
 	}))
 	defer ts.Close()

@@ -14,12 +14,15 @@ import (
 	"time"
 )
 
+var errRecorderRevoked = errors.New("recorder client: recording no longer authorized")
+
 // RecorderClientConfig holds ingest endpoint details and compliance policies.
 type RecorderClientConfig struct {
 	SessionID     string
 	IngestURL     string
 	IngestToken   string
 	Epoch         int64
+	HighWatermark int64
 	LeaseTTL      time.Duration
 	MaxBatchBytes int
 	MaxQueueBytes int
@@ -99,9 +102,10 @@ type RecorderClient struct {
 	pendingEvents []RecordedEvent
 	queuedBytes   int
 
-	lastAckAt time.Time
-	startedAt time.Time
-	closed    bool
+	lastAckAt      time.Time
+	startedAt      time.Time
+	closed         bool
+	captureMissing bool
 }
 
 // NewRecorderClient initializes a new Recorder Ingest client.
@@ -114,6 +118,9 @@ func NewRecorderClient(cfg RecorderClientConfig) (*RecorderClient, error) {
 	}
 	if cfg.Epoch <= 0 {
 		cfg.Epoch = 1
+	}
+	if cfg.HighWatermark < 0 {
+		return nil, errors.New("recorder client: invalid sequence")
 	}
 	if cfg.LeaseTTL <= 0 {
 		cfg.LeaseTTL = 60 * time.Second
@@ -131,14 +138,18 @@ func NewRecorderClient(cfg RecorderClientConfig) (*RecorderClient, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
+	transport := *client
+	transport.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	rc := &RecorderClient{
 		cfg:           cfg,
-		httpClient:    client,
+		httpClient:    &transport,
 		pendingFrames: make([]RecordedFrame, 0, 32),
 		pendingEvents: make([]RecordedEvent, 0, 32),
 		startedAt:     time.Now().UTC(),
 	}
+	rc.seqCounter.Store(cfg.HighWatermark)
+	rc.ackedSeq.Store(cfg.HighWatermark)
 	if cfg.Spooler != nil {
 		pending, err := cfg.Spooler.ReadPendingBatches(cfg.SessionID)
 		if err != nil {
@@ -169,6 +180,9 @@ func (c *RecorderClient) EnqueueFrame(frame RecordedFrame) bool {
 	if c.closed {
 		return false
 	}
+	if frame.FrameKind == "capture_unavailable" && c.captureMissing {
+		return true
+	}
 
 	if frame.MonitorID == "" {
 		frame.MonitorID = "primary"
@@ -189,6 +203,7 @@ func (c *RecorderClient) EnqueueFrame(frame RecordedFrame) bool {
 	}
 
 	c.pendingFrames = append(c.pendingFrames, frame)
+	c.captureMissing = frame.FrameKind == "capture_unavailable"
 	c.queuedBytes += approxSize
 	return true
 }
@@ -229,6 +244,9 @@ func (c *RecorderClient) Flush(ctx context.Context) error {
 		return nil
 	}
 	drainErr := c.drainSpool(ctx)
+	if errors.Is(drainErr, errRecorderRevoked) {
+		return drainErr
+	}
 	processed, spooled, err := c.flushBatch(ctx, drainErr)
 	if spooled {
 		return nil
@@ -299,6 +317,9 @@ func (c *RecorderClient) flushBatch(ctx context.Context, sendErr error) (process
 		sendErr = c.postBatchHTTP(ctx, body, batch.lastSequence())
 	}
 	if sendErr != nil {
+		if errors.Is(sendErr, errRecorderRevoked) {
+			return true, false, sendErr
+		}
 		if c.cfg.Spooler == nil {
 			return true, false, fmt.Errorf("recorder client: batch not acknowledged: %w", sendErr)
 		}
@@ -335,12 +356,22 @@ func (c *RecorderClient) postBatchHTTP(ctx context.Context, body []byte, expecte
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		return errRecorderRevoked
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("recorder batch HTTP %d", resp.StatusCode)
 	}
 
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(raw) > 4096 {
+		return errors.New("recorder client: incomplete batch response")
+	}
 	var ack BatchACK
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&ack); err != nil {
+	if err := json.Unmarshal(raw, &ack); err != nil {
 		return fmt.Errorf("recorder client: decode ACK: %w", err)
 	}
 	if ack.SessionID != c.cfg.SessionID || ack.Epoch != c.cfg.Epoch ||
@@ -400,6 +431,9 @@ func (c *RecorderClient) Complete(ctx context.Context, status, reason string) er
 	c.mu.Unlock()
 
 	unconfirmed := c.drainSpool(ctx)
+	if errors.Is(unconfirmed, errRecorderRevoked) {
+		return unconfirmed
+	}
 	for {
 		processed, spooled, err := c.flushBatch(ctx, unconfirmed)
 		if !processed {
@@ -416,7 +450,11 @@ func (c *RecorderClient) Complete(ctx context.Context, status, reason string) er
 		return fmt.Errorf("recorder client: session still has unconfirmed batches: %w", unconfirmed)
 	}
 
-	completeURL := strings.Replace(c.cfg.IngestURL, "/batch", "/complete", 1)
+	base, ok := strings.CutSuffix(c.cfg.IngestURL, "/batch")
+	if !ok {
+		return errors.New("recorder client: invalid batch endpoint")
+	}
+	completeURL := base + "/complete"
 	completePayload := map[string]any{
 		"epoch":  c.cfg.Epoch,
 		"status": status,
@@ -439,8 +477,18 @@ func (c *RecorderClient) Complete(ctx context.Context, status, reason string) er
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("recorder complete HTTP %d", resp.StatusCode)
+	}
+	var ack struct {
+		OK        bool   `json:"ok"`
+		SessionID string `json:"session_id"`
+		Epoch     *int64 `json:"epoch"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &ack) != nil || !ack.OK ||
+		ack.SessionID != "" && ack.SessionID != c.cfg.SessionID || ack.Epoch != nil && *ack.Epoch != c.cfg.Epoch {
+		return errors.New("recorder client: unconfirmed completion")
 	}
 	if c.cfg.Spooler != nil {
 		return c.cfg.Spooler.RemoveSession(c.cfg.SessionID)

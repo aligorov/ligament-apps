@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import '../api/client.dart';
 import 'input_injector.dart';
 import 'link_host_readiness.dart';
 import 'link_host_recorder.dart';
@@ -501,6 +502,7 @@ class LinkHostWorkerState extends ChangeNotifier {
   String confirmationCode = '';
   int confirmationDigits = 2;
   bool recordingEnabled = false;
+  bool recordingInterrupted = false;
   bool recordingMandatory = false;
   String recordingReason = '';
 
@@ -522,11 +524,18 @@ class LinkHostWorkerState extends ChangeNotifier {
     accessType = type;
     confirmationDigits = digits;
     recordingEnabled = recording;
+    recordingInterrupted = false;
     recordingMandatory = mandatoryRecording;
     recordingReason = policyReason;
     phase = type == 'attended'
         ? LinkHostWorkerPhase.awaitingConsent
         : LinkHostWorkerPhase.connecting;
+    notifyListeners();
+  }
+
+  void recordingStopped() {
+    recordingEnabled = false;
+    recordingInterrupted = true;
     notifyListeners();
   }
 
@@ -912,7 +921,13 @@ Future<void> _runConnectedLinkHostWorker(
     'session_id': sessionId,
     'result': 'validated'
   });
-  final recordingConfig = LinkRecordingConfig.fromWire(offer['recording']);
+  final LinkRecordingConfig recordingConfig;
+  try {
+    recordingConfig = await resolveHostRecording(sessionId, offer['recording']);
+  } catch (_) {
+    await unixTransport?.close();
+    rethrow;
+  }
   state.showSession(
     sessionId,
     accessMode,
@@ -946,17 +961,14 @@ Future<void> _runConnectedLinkHostWorker(
           spool: recordingConfig.spoolEnabled
               ? LinkSpoolStorage(
                   sessionId: sessionId,
+                  epoch: recordingConfig.epoch,
                   maxSpoolBytes: recordingConfig.maxSpoolBytes,
                 )
               : null,
           onMandatoryViolation: (reason) => unawaited(session.reject(reason)),
+          onAccessRevoked: state.recordingStopped,
         )
       : null;
-  // Немедленно активируем recorder при наличии настроек записи,
-  // чтобы session_start сразу отправился на сервер и продлил аренду сессии.
-  if (recordingConfig.isActive) {
-    recorder?.start();
-  }
   final peer = FlutterLinkHostPeer(
     debugSessionId: sessionId,
     onConnected: () {
@@ -970,11 +982,18 @@ Future<void> _runConnectedLinkHostWorker(
         !recorder.config.isStrict ||
         recorder.firstFrameAcked,
     onControlInputObserved: recorder?.observeControlInput,
+    confirmFirstFrame: recorder?.confirmFirstScreenFrame,
+    mayRecord: () => recorder?.acceptingFrames == true,
     onDesktopChanged: recorder?.notifyDesktopChanged,
     onChatMessageReceived: state.receiveChatMessage,
     onFrameCaptured: recorder == null
         ? null
         : (kind, bytes, monitorId) async {
+            if (kind == 'keyframe') recorder.start();
+            if (bytes.isEmpty) {
+              recorder.captureUnavailable(monitorId);
+              return;
+            }
             final frameInfo = await prepareRecordedFrame(bytes);
             if (frameInfo != null) {
               final enqueued = recorder.enqueueFrame(
@@ -994,6 +1013,7 @@ Future<void> _runConnectedLinkHostWorker(
                     });
               }
             } else {
+              recorder.captureUnavailable(monitorId);
               DebugLogService.instance.record('link.recorder.prepare_failed',
                   fields: {
                     'kind': kind,
@@ -1153,7 +1173,7 @@ Future<void> _runConnectedLinkHostWorker(
     DebugLogService.instance.record('link.shutdown.begin');
     final isTailFlushed = await recorder?.stop(reason: 'session_ended') ?? true;
     DebugLogService.instance.record(
-        isTailFlushed ? 'link.recorder.tail_saved' : 'link.recorder.tail_spooled');
+        isTailFlushed ? 'link.recorder.tail_saved' : 'link.recorder.tail_unconfirmed');
     if (!isTailFlushed) {
       try {
         await session.reject('recorder_tail_lost');
@@ -1218,6 +1238,30 @@ class _LinkActiveFileDownload {
   Timer? stallTimer;
 }
 
+/// A restarted host reuses the scoped relay credential only with the original
+/// Core URL. The previous sequence may have advanced since the initial offer.
+Future<LinkRecordingConfig> resolveHostRecording(String sessionId, Object? raw) async {
+  final config = LinkRecordingConfig.fromWire(raw);
+  if (!config.isActive || raw is! Map || raw['refresh_policy'] != true) {
+    return config;
+  }
+  final uri = Uri.parse(config.ingestUrl);
+  final suffix = '/api/v1/link/sessions/$sessionId/recorder/batch';
+  if (!LinkHostRecorder.isSecureIngestUri(uri) || uri.userInfo.isNotEmpty ||
+      uri.hasQuery || uri.hasFragment || !config.ingestUrl.endsWith(suffix)) {
+    throw const FormatException('Invalid recorder recovery endpoint');
+  }
+  final core = ApiClient(
+    baseUrl: config.ingestUrl.substring(0, config.ingestUrl.length - suffix.length),
+    token: config.ingestToken,
+  );
+  final current = await core.startSupportRecording(sessionId);
+  if (current['unavailable'] == true && config.isStrict) {
+    throw const LinkHostReadinessException('recorder_first_frame_unavailable');
+  }
+  return LinkRecordingConfig.fromWire(current);
+}
+
 /// Flutter WebRTC peer implementation used by the interactive Link worker.
 class FlutterLinkHostPeer implements LinkHostPeer {
   FlutterLinkHostPeer({
@@ -1227,6 +1271,8 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     this.onDesktopChanged,
     this.onChatMessageReceived,
     this.onFrameCaptured,
+    this.confirmFirstFrame,
+    this.mayRecord,
     this.isRecorderReady,
     this.policy = const LinkSessionPolicy(),
     this.recordingConfig,
@@ -1289,8 +1335,10 @@ class FlutterLinkHostPeer implements LinkHostPeer {
   final void Function(Map<String, dynamic> input)? onControlInputObserved;
   final void Function()? onDesktopChanged;
   final void Function(Map<String, dynamic> message)? onChatMessageReceived;
-  final void Function(String frameKind, Uint8List bytes, String monitorId)?
+  final Future<void> Function(String frameKind, Uint8List bytes, String monitorId)?
       onFrameCaptured;
+  final Future<bool> Function()? confirmFirstFrame;
+  final bool Function()? mayRecord;
   final bool Function()? isRecorderReady;
   final LinkSessionPolicy policy;
   final LinkRecordingConfig? recordingConfig;
@@ -1373,7 +1421,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
 
   Future<void> _captureRecorderSnapshot(String frameKind) async {
     final cb = onFrameCaptured;
-    if (cb == null || _closed) return;
+    if (cb == null || _closed || mayRecord?.call() == false) return;
     if (_capturingFrame) {
       if (frameKind == 'keyframe') {
         _pendingKeyframe = true;
@@ -1443,8 +1491,9 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       // which deadlocks at 100% CPU during Winlogon -> Default transitions.
       if (bytes != null && bytes.isNotEmpty && !_closed) {
         _lastFrameCaptureAt = DateTime.now();
-        cb(frameKind, bytes, currentMonitorId);
+        await cb(frameKind, bytes, currentMonitorId);
       } else if (!_closed) {
+        await cb('capture_unavailable', Uint8List(0), currentMonitorId);
         _peerLog('link.capture.snapshot_unavailable', fields: {
           'phase': 'recorder_snapshot',
           'reason': 'empty_capture',
@@ -2042,6 +2091,15 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       throw StateError('Link host peer closed during capture');
     }
     _stream = capture;
+    if (recordingConfig?.isStrict == true) {
+      // LinkHostSession.start has already checked consent and number matching.
+      // Do not attach tracks or create an SDP answer before the durable ACK.
+      await _captureRecorderSnapshot('keyframe');
+      final confirmed = !_closed && await confirmFirstFrame?.call() == true;
+      if (_closed || !confirmed) {
+        throw const LinkHostReadinessException('recorder_first_frame_unavailable');
+      }
+    }
     MediaStream? audioCapture = capture.getAudioTracks().isNotEmpty
         ? capture
         : await _peerStep('acquire_audio', _acquireAudioStream);

@@ -317,6 +317,8 @@ bool _isValidIceUrl(String url) {
       url.startsWith('turns:');
 }
 
+enum ScreenRecording { off, waiting, recording, gap, unavailable }
+
 /// Сервис управления WebRTC экраном и вводом для удаленной поддержки (SOS).
 class SupportService extends ChangeNotifier {
   SupportService({
@@ -431,7 +433,10 @@ class SupportService extends ChangeNotifier {
   final TelemetryService _telemetry = TelemetryService();
 
   LinkHostRecorder? _recorder;
+  ScreenRecording _screenRecording = ScreenRecording.off;
+  ScreenRecording get screenRecording => _screenRecording;
   Timer? _recorderSnapshotTimer;
+  Timer? _recorderRetryTimer;
   bool _capturingRecorderFrame = false;
   bool _pendingRecorderKeyframe = false;
 
@@ -1319,6 +1324,11 @@ class SupportService extends ChangeNotifier {
 
       // Создаем и отправляем SDP Offer (M-1: state=active только после
       // onConnectionState==connected)
+      if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
+        phase = 'recorder_policy';
+        await _prepareRecorder(sessionId, api, epoch);
+        _requireCaptureEpoch(epoch);
+      }
       phase = 'send_offer';
       await _sendOffer();
       _requireCaptureEpoch(epoch);
@@ -1530,7 +1540,7 @@ class SupportService extends ChangeNotifier {
       _state = SupportSessionState.active;
       _startPeriodicTelemetry();
       _startLeaseWatchdog();
-      _startRecorder();
+      if (_recorder != null) _startRecorderFrames(_recorder!);
       _setWakelock(true);
       if (!kIsWeb && Platform.isWindows) {
         if (serviceHost) {
@@ -2181,52 +2191,110 @@ class SupportService extends ChangeNotifier {
     }
   }
 
-  void _startRecorder() {
-    final sid = _activeSessionId;
-    final api = _api;
-    if (sid == null || sid.isEmpty || api == null) return;
-    try {
-      final base = api.baseUrl;
-      final ingestUrl = '$base/api/v1/link/sessions/$sid/recorder/batch';
-      _recorder?.stop(reason: 'restarted');
-      _recorder = LinkHostRecorder(
-        sessionId: sid,
-        config: LinkRecordingConfig(
-          enabled: true,
-          effectiveMode: 'record+AI',
-          ingestUrl: ingestUrl,
-          ingestToken: api.token ?? '',
-          leaseTtl: const Duration(seconds: 45),
-          maxAckLag: const Duration(seconds: 30),
-        ),
-      );
-      _recorder?.start();
+  void _startRecorderFrames(LinkHostRecorder recorder) {
+    unawaited(_captureRecorderSnapshot('keyframe'));
+    _recorderSnapshotTimer?.cancel();
+    _recorderSnapshotTimer = Timer.periodic(
+      recorder.config.frameInterval,
+      (_) => unawaited(_captureRecorderSnapshot('periodic')),
+    );
+  }
 
-      unawaited(_captureRecorderSnapshot('keyframe'));
-      _recorderSnapshotTimer?.cancel();
-      _recorderSnapshotTimer = Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => unawaited(_captureRecorderSnapshot('periodic')),
-      );
-    } catch (e) {
-      _logSupport('support.exception',
-          error: e, fields: {'phase': 'start_recorder', 'result': 'failed'});
+  Future<void> _prepareRecorder(String sid, ApiClient api, int epoch, {int retry = 0}) async {
+    final policy = await api.startSupportRecording(sid);
+    _requireCaptureEpoch(epoch);
+    if (_activeSessionId != sid || _recorder != null) return;
+    final config = LinkRecordingConfig.fromWire(policy);
+    if (!config.isActive) {
+      _screenRecording = policy['unavailable'] == true
+          ? ScreenRecording.unavailable : ScreenRecording.off;
+      notifyListeners();
+      const delays = [2, 5, 10];
+      if (policy['retryable'] == true && retry < delays.length) {
+        _recorderRetryTimer?.cancel();
+        _recorderRetryTimer = Timer(Duration(seconds: delays[retry]), () async {
+          if (epoch != _captureEpoch || _activeSessionId != sid || _isStopping) return;
+          try {
+            await _prepareRecorder(sid, api, epoch, retry: retry + 1);
+          } catch (error) {
+            if (epoch != _captureEpoch || _activeSessionId != sid || _isStopping) return;
+            _logSupport('support.recorder.retry_failed', error: error);
+            if (_recorder?.config.isStrict == true ||
+                (error is ApiException && error.statusCode == 502 && error.code == 'recorder_start_failed')) {
+              _failSession('Не удалось подтвердить обязательную запись экрана',
+                  reason: 'recorder_start_failed', origin: 'recorder');
+            }
+          }
+        });
+      }
+      return;
+    }
+    late final LinkHostRecorder recorder;
+    recorder = LinkHostRecorder(
+      sessionId: sid,
+      config: config,
+      stopFlushTimeout: const Duration(seconds: 6),
+      onAccessRevoked: () {
+        if (_recorder != recorder) return;
+        _recorderSnapshotTimer?.cancel();
+        _screenRecording = ScreenRecording.unavailable;
+        notifyListeners();
+      },
+      onFirstFrameAcked: () {
+        if (_recorder != recorder || _screenRecording == ScreenRecording.gap) return;
+        _screenRecording = ScreenRecording.recording;
+        notifyListeners();
+      },
+      onMandatoryViolation: (reason) {
+        if (_recorder != recorder) return;
+        _screenRecording = ScreenRecording.unavailable;
+        notifyListeners();
+        if (config.isStrict) {
+          _failSession('Не удалось сохранить обязательную запись экрана',
+              reason: reason, origin: 'recorder');
+        }
+      },
+    );
+    _recorder = recorder;
+    _screenRecording = ScreenRecording.waiting;
+    notifyListeners();
+    recorder.start();
+    if (retry > 0 && _state == SupportSessionState.active) {
+      recorder.captureUnavailable(_currentScreenId ?? '0');
+      _screenRecording = ScreenRecording.gap;
+      notifyListeners();
+    }
+    if (config.requireFirstFrame && config.isStrict) {
+      await _captureRecorderSnapshot('keyframe', beforeOffer: true);
+      _requireCaptureEpoch(epoch);
+      final confirmed = await recorder.confirmFirstScreenFrame();
+      _requireCaptureEpoch(epoch);
+      if (!confirmed) {
+        throw StateError('recorder_first_frame_unavailable');
+      }
+    }
+    if (_state == SupportSessionState.active && _recorder == recorder) {
+      _startRecorderFrames(recorder);
     }
   }
 
-  void _stopRecorder() {
+  Future<void> _stopRecorder() async {
+    _recorderRetryTimer?.cancel();
+    _recorderRetryTimer = null;
     _recorderSnapshotTimer?.cancel();
     _recorderSnapshotTimer = null;
+    _pendingRecorderKeyframe = false;
     final rec = _recorder;
     _recorder = null;
-    if (rec != null) {
-      unawaited(rec.stop(reason: 'session_ended'));
+    _screenRecording = ScreenRecording.off;
+    if (rec != null && !await rec.stop(reason: 'session_ended')) {
+      _logSupport('support.recorder.unconfirmed', fields: {'result': 'failed'});
     }
   }
 
-  Future<void> _captureRecorderSnapshot(String frameKind) async {
+  Future<void> _captureRecorderSnapshot(String frameKind, {bool beforeOffer = false}) async {
     final rec = _recorder;
-    if (rec == null || _state != SupportSessionState.active) {
+    if (rec == null || !rec.acceptingFrames || (!beforeOffer && _state != SupportSessionState.active)) {
       return;
     }
     if (_capturingRecorderFrame) {
@@ -2236,8 +2304,9 @@ class SupportService extends ChangeNotifier {
       return;
     }
     _capturingRecorderFrame = true;
+    final srcId = _currentScreenId ?? '0';
+    var captured = false;
     try {
-      final srcId = _currentScreenId ?? '0';
       Uint8List? bytes;
 
       // 1. Приоритетный захват на Windows через Win32 GDI (не конфликтует с DXGI)
@@ -2276,10 +2345,10 @@ class SupportService extends ChangeNotifier {
       }
       if (bytes != null &&
           bytes.isNotEmpty &&
-          _state == SupportSessionState.active) {
+          _recorder == rec && (beforeOffer || _state == SupportSessionState.active)) {
         final frameInfo = await prepareRecordedFrame(bytes);
-        if (frameInfo != null) {
-          rec.enqueueFrame(
+        if (frameInfo != null && _recorder == rec && srcId == (_currentScreenId ?? '0')) {
+          captured = rec.enqueueFrame(
             frameKind: frameKind,
             payload: frameInfo.payload,
             monitorId: srcId,
@@ -2294,6 +2363,13 @@ class SupportService extends ChangeNotifier {
           error: error,
           fields: {'phase': 'capture_recorder_snapshot', 'result': 'failed'});
     } finally {
+      if (!captured && _recorder == rec && rec.acceptingFrames) {
+        rec.captureUnavailable(srcId);
+        if (_screenRecording != ScreenRecording.gap) {
+          _screenRecording = ScreenRecording.gap;
+          notifyListeners();
+        }
+      }
       _capturingRecorderFrame = false;
       if (_pendingRecorderKeyframe && _state == SupportSessionState.active) {
         _pendingRecorderKeyframe = false;
@@ -2824,7 +2900,7 @@ class SupportService extends ChangeNotifier {
       _iceRestartAttempts = 0;
       _lastIceRestartAt = null;
 
-      _stopRecorder();
+      final recordingStopped = _stopRecorder();
 
       _pendingCandidates.clear();
 
@@ -3013,6 +3089,7 @@ class SupportService extends ChangeNotifier {
             error: error,
             fields: {'phase': 'stop_screen_sharing', 'result': 'failed'});
       }
+      await recordingStopped;
     } catch (e) {
       _logSupport('support.exception',
           error: e,

@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../api/client.dart';
+import '../models/call_recording.dart';
 import '../models/chat_models.dart';
 import 'alert_service.dart';
 import 'call_session_manager.dart';
@@ -741,16 +742,15 @@ class ChatService extends ChangeNotifier {
   bool get isWsConnected => _isWsConnected;
 
   void _bindCallCallbacks() {
-    CallSessionManager.instance.onToggleRecording = (callId, {required record, bool isVideo = false}) {
-      final client = _lastClient;
-      if (client == null) return Future.value(<String, dynamic>{});
-      return client.toggleCallRecording(callId, record: record, isVideo: isVideo);
-    };
-    CallSessionManager.instance.onSendRecordOffer = (callId, {required sdp, String? participantId}) {
-      final client = _lastClient;
-      if (client == null) return Future.value(<String, dynamic>{});
-      return client.sendCallRecordOffer(callId, sdp: sdp, participantId: participantId);
-    };
+    ApiClient client() => _lastClient ?? (throw StateError('Chat disconnected'));
+    CallSessionManager.instance.onReadRecording =
+        (callId) => client().readCallRecording(callId);
+    CallSessionManager.instance.onToggleRecording =
+        (callId, {required record, bool isVideo = false}) =>
+            client().toggleCallRecording(callId, record: record, isVideo: isVideo);
+    CallSessionManager.instance.onSendRecordOffer =
+        (intervalId, {required sdp}) =>
+            client().sendCallRecordOffer(intervalId, sdp: sdp);
   }
 
   void connectWebSocket(ApiClient client, {bool force = false}) {
@@ -832,6 +832,7 @@ class ChatService extends ChangeNotifier {
         CallSessionManager.instance.onSendSignal = sendWebRTCSignal;
         _reconnectBackoff.reset();
         _flushPendingOutgoingWs();
+        unawaited(CallSessionManager.instance.syncRecording());
         if (_activeChatId != null && _isForeground) {
           joinChatRoom(_activeChatId!);
           if (_lastClient != null) {
@@ -1163,13 +1164,15 @@ class ChatService extends ChangeNotifier {
         CallSessionManager.instance.endCall(notifyPeer: false);
       }
     } else if (type == 'call.recording') {
-      final payload = event['payload'] as Map<String, dynamic>? ?? {};
-      final isRecorded = payload['is_recorded'] == true;
-      final recId = payload['recorder_session_id'] as String?;
-      CallSessionManager.instance.handleRecordingState(
-        isRecorded: isRecorded,
-        recorderSessionId: recId,
-      );
+      final payload = event['payload'];
+      if (payload is! Map<String, dynamic>) return;
+      try {
+        CallSessionManager.instance.handleRecordingState(
+          CallRecordingState.fromJson(payload),
+        );
+      } on FormatException {
+        DebugLogService.instance.record('call.recording.invalid_event');
+      }
     } else if (type == 'chat.read_pointer') {
       final chatId = event['chat_id'] as String? ?? '';
       final topicId = (event['topic_id'] as num?)?.toInt() ?? 0;

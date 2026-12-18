@@ -3,7 +3,18 @@ package linkagent
 import (
 	"image"
 	"math/bits"
+	"time"
 )
+
+// CaptureWorkerOptions enables the visible controls required for manual console recording.
+type CaptureWorkerOptions struct {
+	ShowIndicator bool
+	RequesterName string
+	ExpiresAt     time.Time
+	Username      string
+	Domain        string
+	LogonTime     time.Time
+}
 
 // IPC message types sent by CaptureWorker over the Named Pipe to Session 0 Supervisor
 const (

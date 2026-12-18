@@ -5,26 +5,93 @@ package linkagent
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID uint32, active *activeRDSSession, fps float64, quality int) {
-	defer func() {
-		s.mu.Lock()
-		if current, ok := s.sessions[wtsSessionID]; ok && current == active {
-			delete(s.sessions, wtsSessionID)
+func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID uint32, active *activeRDSSession, fps float64, quality int) string {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reason := "capture_unavailable"
+
+	// Bind capture to the current authorized desktop. Console recording uses
+	// the administrator's enabled policy and the visible in-session indicator.
+	currentUser := func() bool {
+		if active.captureKind == "console" {
+			all, err := EnumerateAllWTSSessions()
+			if err != nil || ctx.Err() != nil {
+				return false
+			}
+			for _, session := range all {
+				if consoleSessionMatches(active.wtsSession, session) {
+					return true
+				}
+			}
+			return false
 		}
-		s.mu.Unlock()
-	}()
+		return ctx.Err() == nil && wtsSessionID != 0 && active.wtsSession.Username != "" &&
+			queryWTSProtocolType(wtsSessionID) == WTSProtocolRDP &&
+			strings.EqualFold(queryWTSString(wtsSessionID, wtsInfoUserName), active.wtsSession.Username) &&
+			strings.EqualFold(queryWTSString(wtsSessionID, wtsInfoDomainName), active.wtsSession.Domain)
+	}
+	if !currentUser() {
+		return reason
+	}
+	// RDP keeps its existing per-session confirmation. Console recording
+	// starts from Core's switch and still cannot capture before its indicator.
+	if active.captureKind != "console" {
+
+		notice := wtsapi.NewProc("WTSSendMessageW")
+		if notice.Find() != nil {
+			return reason
+		}
+		title, _ := windows.UTF16FromString("Ligament Recorder")
+		body := "Разрешить запись экрана до отключения этого сеанса RDP? Запись будет храниться в архиве организации."
+		if active.analysisEnabled {
+			body += " Для этой записи разрешён анализ с помощью ИИ."
+		}
+		message, _ := windows.UTF16FromString(body)
+		const yesNoDefaultNo = 0x04 | 0x100 | 0x40
+		const idYes = 6
+		type confirmation struct {
+			ok    uintptr
+			reply uint32
+		}
+		answer := make(chan confirmation, 1)
+		// WTSSendMessage cannot be canceled. The bounded call may finish after a
+		// stop request, but its result must never start capture in that case.
+		go func() {
+			var reply uint32
+			ok, _, _ := notice.Call(0, uintptr(wtsSessionID), uintptr(unsafe.Pointer(&title[0])), uintptr((len(title)-1)*2),
+				uintptr(unsafe.Pointer(&message[0])), uintptr((len(message)-1)*2), yesNoDefaultNo, 35, uintptr(unsafe.Pointer(&reply)), 1)
+			answer <- confirmation{ok, reply}
+		}()
+		var response confirmation
+		select {
+		case <-ctx.Done():
+			return "service_shutdown"
+		case response = <-answer:
+		}
+		if response.ok == 0 || !currentUser() {
+			return reason
+		}
+		if response.reply != idYes {
+			reason = "recording_declined"
+			return reason
+		}
+
+	}
 
 	pipeNonce := make([]byte, 8)
 	_, _ = rand.Read(pipeNonce)
@@ -34,18 +101,18 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	pipeNameUTF16, err := windows.UTF16PtrFromString(pipeName)
 	if err != nil {
 		s.logf("[RDS] encode pipe name failed: %v", err)
-		return
+		return reason
 	}
 
 	sd, err := windows.SecurityDescriptorFromString(linkHostPipeSDDL)
 	if err != nil {
 		s.logf("[RDS] parse SDDL failed: %v", err)
-		return
+		return reason
 	}
 	absSD, err := sd.ToAbsolute()
 	if err != nil {
 		s.logf("[RDS] convert SD to absolute failed: %v", err)
-		return
+		return reason
 	}
 	secAttrs := windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
@@ -60,7 +127,7 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	)
 	if err != nil {
 		s.logf("[RDS] create named pipe failed: %v", err)
-		return
+		return reason
 	}
 	defer windows.CloseHandle(pipe)
 
@@ -68,11 +135,18 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	exePath, err := os.Executable()
 	if err != nil {
 		s.logf("[RDS] resolve executable failed: %v", err)
-		return
+		return reason
 	}
 
 	cmdLine := fmt.Sprintf("\"%s\" --capture-worker --pipe=%s --session-id=%d --fps=%.2f --quality=%d",
 		exePath, pipeName, wtsSessionID, fps, quality)
+	if active.captureKind == "console" {
+		cmdLine += " --recording-indicator --expires-at=" + active.expiresAt.UTC().Format(time.RFC3339) +
+			" --requester-base64=" + base64.RawURLEncoding.EncodeToString([]byte(active.requesterName)) +
+			" --username-base64=" + base64.RawURLEncoding.EncodeToString([]byte(active.wtsSession.Username)) +
+			" --domain-base64=" + base64.RawURLEncoding.EncodeToString([]byte(active.wtsSession.Domain)) +
+			" --logon-time=" + active.wtsSession.LogonTime.UTC().Format(time.RFC3339Nano)
+	}
 	cmdLineUTF16, _ := windows.UTF16PtrFromString(cmdLine)
 	dirUTF16, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
 	desktopUTF16, _ := windows.UTF16PtrFromString(`winsta0\default`)
@@ -80,14 +154,14 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	token, err := systemTokenForSession(wtsSessionID)
 	if err != nil {
 		s.logf("[RDS] acquire system token for session %d failed: %v", wtsSessionID, err)
-		return
+		return reason
 	}
 	defer token.Close()
 
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		s.logf("[RDS] create job object failed: %v", err)
-		return
+		return reason
 	}
 	defer windows.CloseHandle(job)
 
@@ -124,10 +198,14 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	)
 	if err != nil {
 		s.logf("[RDS] CreateProcessAsUser for session %d failed: %v", wtsSessionID, err)
-		return
+		return reason
 	}
 	defer windows.CloseHandle(procInfo.Process)
 	defer windows.CloseHandle(procInfo.Thread)
+	defer func() {
+		_ = windows.TerminateJobObject(job, 0)
+		_, _ = windows.WaitForSingleObject(procInfo.Process, 5000)
+	}()
 
 	_ = windows.AssignProcessToJobObject(job, procInfo.Process)
 	_, _ = windows.ResumeThread(procInfo.Thread)
@@ -137,7 +215,7 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
-			return
+			return reason
 		}
 		err := windows.ConnectNamedPipe(pipe, nil)
 		if err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
@@ -148,20 +226,27 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	}
 	if !connected {
 		s.logf("[RDS] worker for session %d failed to connect to pipe in time", wtsSessionID)
-		return
+		return reason
 	}
 
 	// Flush ticker for outgoing batches
 	flushTicker := time.NewTicker(2 * time.Second)
 	defer flushTicker.Stop()
 
+	var flush sync.WaitGroup
+	flush.Add(1)
+	defer func() { cancel(); flush.Wait() }()
 	go func() {
+		defer flush.Done()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-flushTicker.C:
-				_ = active.recorder.Flush(ctx)
+				if errors.Is(active.recorder.Flush(ctx), errRecorderRevoked) {
+					active.stop("recording_revoked")
+					return
+				}
 			}
 		}
 	}()
@@ -170,13 +255,13 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	buffer := make([]byte, linkHostFrameLimit)
 	for {
 		if ctx.Err() != nil {
-			return
+			return reason
 		}
 		available, peekErr := peekPipeBytes(pipe)
 		if peekErr != nil {
 			if errors.Is(peekErr, windows.ERROR_PIPE_NOT_CONNECTED) || errors.Is(peekErr, windows.ERROR_BROKEN_PIPE) {
 				s.logf("[RDS] pipe closed for session %d", wtsSessionID)
-				return
+				return reason
 			}
 			time.Sleep(20 * time.Millisecond)
 			continue
@@ -185,9 +270,12 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 			time.Sleep(20 * time.Millisecond)
 			continue
 		}
-		if available > linkHostFrameLimit {
-			time.Sleep(20 * time.Millisecond)
-			continue
+		if available > 12<<20 {
+			s.logf("[RDS] oversized frame in session %d", wtsSessionID)
+			return reason
+		}
+		if int(available) > len(buffer) {
+			buffer = make([]byte, available)
 		}
 
 		var bytesRead uint32
@@ -197,7 +285,7 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
-			return
+			return reason
 		}
 
 		if bytesRead > 0 {
@@ -210,20 +298,30 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 				case WorkerMsgFrame:
 					var frame WorkerFrameMessage
 					if json.Unmarshal(payload, &frame) == nil {
-						active.recorder.EnqueueFrame(RecordedFrame{
+						if !active.recorder.EnqueueFrame(RecordedFrame{
 							FrameKind:     "periodic",
 							Width:         frame.Width,
 							Height:        frame.Height,
 							Codec:         frame.Codec,
 							PayloadBase64: frame.PayloadBase64,
 							CapturedAt:    frame.CapturedAt,
-							WindowTitle:   frame.WindowTitle,
-							ProcessName:   frame.ProcessName,
-						})
+						}) {
+							active.recorder.EnqueueFrame(RecordedFrame{FrameKind: "capture_unavailable", CapturedAt: frame.CapturedAt})
+						}
 					}
 				case WorkerMsgEvent:
 					var ev WorkerEventMessage
 					if json.Unmarshal(payload, &ev) == nil {
+						if active.captureKind == "console" && (ev.EventKind == "user_stopped" || ev.EventKind == "indicator_unavailable" || ev.EventKind == "session_inactive") {
+							if ev.EventKind == "indicator_unavailable" {
+								return "capture_unavailable"
+							}
+							return ev.EventKind
+						}
+						if ev.EventKind == "capture_unavailable" {
+							active.recorder.EnqueueFrame(RecordedFrame{FrameKind: "capture_unavailable", CapturedAt: ev.OccurredAt})
+							continue
+						}
 						active.recorder.EnqueueEvent(RecordedEvent{
 							EventType:  ev.EventKind,
 							Source:     "host_system",

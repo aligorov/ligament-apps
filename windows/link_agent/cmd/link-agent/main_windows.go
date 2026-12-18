@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -116,9 +117,25 @@ func runCaptureWorkerCLI() {
 	var sessionID uint32
 	var targetFPS float64 = 1.0
 	var quality int = 65
+	var recordingOptions linkagent.CaptureWorkerOptions
 
 	for _, arg := range os.Args[2:] {
-		if strings.HasPrefix(arg, "--pipe=") {
+		if arg == "--recording-indicator" {
+			recordingOptions.ShowIndicator = true
+		} else if strings.HasPrefix(arg, "--expires-at=") {
+			recordingOptions.ExpiresAt, _ = time.Parse(time.RFC3339, strings.TrimPrefix(arg, "--expires-at="))
+		} else if strings.HasPrefix(arg, "--requester-base64=") {
+			name, _ := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(arg, "--requester-base64="))
+			recordingOptions.RequesterName = string(name)
+		} else if strings.HasPrefix(arg, "--username-base64=") {
+			name, _ := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(arg, "--username-base64="))
+			recordingOptions.Username = string(name)
+		} else if strings.HasPrefix(arg, "--domain-base64=") {
+			name, _ := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(arg, "--domain-base64="))
+			recordingOptions.Domain = string(name)
+		} else if strings.HasPrefix(arg, "--logon-time=") {
+			recordingOptions.LogonTime, _ = time.Parse(time.RFC3339Nano, strings.TrimPrefix(arg, "--logon-time="))
+		} else if strings.HasPrefix(arg, "--pipe=") {
 			pipePath = strings.TrimPrefix(arg, "--pipe=")
 		} else if strings.HasPrefix(arg, "--session-id=") {
 			_, _ = fmt.Sscanf(strings.TrimPrefix(arg, "--session-id="), "%d", &sessionID)
@@ -136,7 +153,7 @@ func runCaptureWorkerCLI() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := linkagent.RunCaptureWorker(ctx, pipePath, sessionID, targetFPS, quality); err != nil {
+	if err := linkagent.RunCaptureWorker(ctx, pipePath, sessionID, targetFPS, quality, recordingOptions); err != nil {
 		log.Fatalf("capture worker failed: %v", err)
 	}
 }
@@ -188,6 +205,7 @@ func (*agentService) Execute(_ []string, requests <-chan svc.ChangeRequest, stat
 		serviceLog(logger, logErr, "RDS supervisor initialization failed: %v", rdsErr)
 	} else {
 		workerBroker.SetRDSSupervisor(rdsSupervisor)
+		config.Capabilities["console_recording_v1"] = true
 		defer rdsSupervisor.StopAll("service_shutdown")
 		go func() {
 			ticker := time.NewTicker(5 * time.Second)

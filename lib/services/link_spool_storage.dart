@@ -6,6 +6,9 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart' as aead;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:ffi/ffi.dart';
 import 'debug_log_service.dart';
 
@@ -30,15 +33,12 @@ class LinkSpoolQuotaExceededException implements Exception {
 /// Используется в режиме failure_policy=resilient для непрерывной фиксации
 /// кадров при сетевых задержках или недоступности сервера Recorder.
 ///
-/// Безопасность Data-at-Rest:
-/// 1. Все чанки (.spool) на диске зашифрованы эфемерным симметричным ключом сессии
-///    (CTR-keystream + HMAC-SHA256) в режиме Crypto-shredding.
-/// 2. Ключ сессии хранится исключительно в оперативной памяти процесса хоста.
-/// 3. Любая попытка подделки или повреждения файла на диске отвергается по HMAC.
-/// 4. Права доступа к каталогу ограничиваются системными ACL (SYSTEM, Administrators).
+/// Новые пакеты защищены AES-256-GCM. Ключ хранится отдельно в системном
+/// хранилище, чтобы после перезапуска можно было подтвердить старые пакеты.
 class LinkSpoolStorage {
   LinkSpoolStorage({
     required this.sessionId,
+    int epoch = 1,
     Directory? storageDir,
     this.maxSpoolBytes = 1024 * 1024 * 1024, // 1 GB по умолчанию
     this.minFreeDiskBytes = 500 * 1024 * 1024, // 500 MB Safety Floor
@@ -46,18 +46,26 @@ class LinkSpoolStorage {
     this.freeBytesChecker,
     DebugLogService? debugLog,
   })  : _debugLog = debugLog ?? DebugLogService.instance,
-        storageDir = storageDir ?? _resolveDefaultDirectory(sessionId),
-        _sessionKey = sessionKey ??
-            _resolveInitialKey(
-                storageDir ?? _resolveDefaultDirectory(sessionId), sessionKey);
+        storageDir = storageDir ??
+            _resolveDefaultDirectory(
+                epoch > 1 ? '$sessionId-e$epoch' : sessionId),
+        _providedKey = sessionKey;
 
   final String sessionId;
   final Directory storageDir;
   final int maxSpoolBytes;
   final int minFreeDiskBytes;
   final FutureOr<int?> Function()? freeBytesChecker;
-  final Uint8List _sessionKey;
+  final Uint8List? _providedKey;
+  late Uint8List _sessionKey;
   final DebugLogService _debugLog;
+  static const _vault = FlutterSecureStorage(
+    mOptions: MacOsOptions(useDataProtectionKeyChain: false),
+  );
+  static final _cipher = aead.AesGcm.with256bits();
+  static const _magic = [0x4c, 0x52, 0x53, 0x50, 0x02]; // LRSP v2
+  static String _keyName(Directory dir) =>
+      'recorder.spool.${sha256.convert(utf8.encode(dir.absolute.path))}';
 
   int _currentSpoolBytes = 0;
   int _pendingCount = 0;
@@ -67,26 +75,10 @@ class LinkSpoolStorage {
 
   int get currentSpoolBytes => _currentSpoolBytes;
   bool get hasPendingChunks => _pendingCount > 0;
-  Uint8List get sessionKey => _sessionKey;
 
   static Uint8List _generateSessionKey() {
     final rng = Random.secure();
     return Uint8List.fromList(List<int>.generate(32, (_) => rng.nextInt(256)));
-  }
-
-  static Uint8List _resolveInitialKey(Directory dir, Uint8List? explicitKey) {
-    if (explicitKey != null) return explicitKey;
-    try {
-      final keyFile =
-          File('${dir.path}${Platform.pathSeparator}.session.key');
-      if (keyFile.existsSync()) {
-        final bytes = keyFile.readAsBytesSync();
-        if (bytes.length == 32) {
-          return Uint8List.fromList(bytes);
-        }
-      }
-    } catch (_) {}
-    return _generateSessionKey();
   }
 
   static Directory _resolveDefaultDirectory(String sessionId) {
@@ -125,6 +117,7 @@ class LinkSpoolStorage {
             try {
               final stat = await entity.stat();
               if (stat.modified.isBefore(threshold)) {
+                await _vault.delete(key: _keyName(entity));
                 await entity.delete(recursive: true);
                 purgedCount++;
               }
@@ -138,64 +131,109 @@ class LinkSpoolStorage {
 
   Future<void> _ensureInitialized() async {
     if (_initialized) return;
-    if (!await storageDir.exists()) {
-      await storageDir.create(recursive: true);
-      await _hardenDirectoryPermissions(storageDir);
+    if (!await storageDir.exists()) await storageDir.create(recursive: true);
+    if (await FileSystemEntity.type(storageDir.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      throw const FileSystemException('Invalid recording spool directory');
     }
+    await _hardenDirectoryPermissions(storageDir);
     final keyFile =
         File('${storageDir.path}${Platform.pathSeparator}.session.key');
-    if (!await keyFile.exists()) {
-      try {
-        await keyFile.writeAsBytes(_sessionKey, flush: true);
-        if (Platform.isLinux || Platform.isMacOS) {
-          await Process.run('chmod', ['0600', keyFile.path])
-              .timeout(const Duration(seconds: 2));
-        }
-      } catch (_) {}
-    }
+    final keyType =
+        await FileSystemEntity.type(keyFile.path, followLinks: false);
     await _recalculateBytes();
+    if (keyType != FileSystemEntityType.notFound &&
+        keyType != FileSystemEntityType.file) {
+      throw const FileSystemException('Invalid recording key file');
+    }
+    final legacy = keyType == FileSystemEntityType.file
+        ? await keyFile.readAsBytes()
+        : null;
+    final name = _keyName(storageDir);
+    final stored = await _vault.read(key: name);
+    final recovered =
+        stored == null ? legacy ?? _providedKey : base64Decode(stored);
+    if (recovered == null && _pendingCount > 0) {
+      throw const FileSystemException(
+          'Missing key for unconfirmed recording batches');
+    }
+    _sessionKey = recovered == null
+        ? _generateSessionKey()
+        : Uint8List.fromList(recovered);
+    if (_sessionKey.length != 32 ||
+        (legacy != null && !listEquals(legacy, _sessionKey)) ||
+        (_providedKey != null && !listEquals(_providedKey, _sessionKey))) {
+      throw const FileSystemException('Recording spool key mismatch');
+    }
+    if (stored == null) {
+      final encoded = base64Encode(_sessionKey);
+      await _vault.write(key: name, value: encoded);
+      if (await _vault.read(key: name) != encoded) {
+        throw const FileSystemException('Recording key storage unavailable');
+      }
+    }
+    if (legacy != null) await keyFile.delete();
     _initialized = true;
   }
 
   static Future<void> _hardenDirectoryPermissions(Directory dir) async {
-    try {
-      if (Platform.isWindows) {
-        // Ограничиваем наследование и права на чтение для посторонних локальных пользователей
-        await Process.run('icacls', [
-          dir.path,
-          '/inheritance:r',
-          '/grant:r',
-          '*S-1-5-18:(OI)(CI)F', // SYSTEM
-          '/grant:r',
-          '*S-1-5-32-544:(OI)(CI)F', // Administrators
-        ]).timeout(const Duration(seconds: 2));
-      } else if (Platform.isLinux || Platform.isMacOS) {
-        await Process.run('chmod', ['0700', dir.path])
-            .timeout(const Duration(seconds: 2));
+    final ProcessResult result;
+    if (Platform.isWindows) {
+      final identity =
+          await Process.run('whoami', ['/user', '/fo', 'csv', '/nh'])
+              .timeout(const Duration(seconds: 2));
+      final sid = RegExp(r'S-\d+(?:-\d+)+')
+          .firstMatch(identity.stdout.toString())
+          ?.group(0);
+      if (identity.exitCode != 0 || sid == null) {
+        throw const FileSystemException('Recording host identity unavailable');
       }
-    } catch (_) {}
+      result = await Process.run('icacls', [
+        dir.path,
+        '/inheritance:r',
+        for (final id in {'S-1-5-18', 'S-1-5-32-544', sid}) ...[
+          '/grant:r',
+          '*$id:(OI)(CI)F',
+        ],
+      ]).timeout(const Duration(seconds: 2));
+    } else if (Platform.isLinux || Platform.isMacOS) {
+      result = await Process.run('chmod', ['0700', dir.path])
+          .timeout(const Duration(seconds: 2));
+    } else {
+      return;
+    }
+    if (result.exitCode != 0) {
+      throw const FileSystemException(
+          'Recording directory permissions unavailable');
+    }
+  }
+
+  Future<void> releaseConfirmedKey() async {
+    if (!_initialized || _pendingCount != 0 || !await storageDir.exists()) {
+      return;
+    }
+    if (!await storageDir.list(followLinks: false).isEmpty) return;
+    await _vault.delete(key: _keyName(storageDir));
+    _sessionKey.fillRange(0, _sessionKey.length, 0);
+    _initialized = false;
+    await storageDir.delete();
   }
 
   Future<void> _recalculateBytes() async {
     var total = 0;
     var count = 0;
-    try {
-      if (await storageDir.exists()) {
-        await for (final entity in storageDir.list(followLinks: false)) {
-          if (entity is File) {
-            if (entity.path.endsWith('.spool')) {
-              total += await entity.length();
-              count++;
-            } else if (entity.path.endsWith('.tmp')) {
-              // Автоочистка зависших временных файлов после аварийного рестарта
-              try {
-                await entity.delete();
-              } catch (_) {}
-            }
-          }
+    await for (final entity in storageDir.list(followLinks: false)) {
+      if (entity.path.endsWith('.spool')) {
+        if (entity is! File) {
+          throw const FileSystemException('Invalid spool batch');
         }
+        total += await entity.length();
+        count++;
+      } else if (entity is File && entity.path.endsWith('.tmp')) {
+        // Only a sealed, atomically renamed batch is eligible for delivery.
+        await entity.delete();
       }
-    } catch (_) {}
+    }
     _currentSpoolBytes = total;
     _pendingCount = count;
   }
@@ -208,36 +246,52 @@ class LinkSpoolStorage {
   Future<List<File>> getPendingBatches() async {
     await _ensureInitialized();
     final files = <File>[];
-    try {
-      if (await storageDir.exists()) {
-        await for (final entity in storageDir.list(followLinks: false)) {
-          if (entity is File && entity.path.endsWith('.spool')) {
-            files.add(entity);
-          }
-        }
+    await for (final entity in storageDir.list(followLinks: false)) {
+      if (!entity.path.endsWith('.spool')) continue;
+      if (entity is! File) {
+        throw const FileSystemException('Invalid spool batch');
       }
-    } catch (_) {}
+      files.add(entity);
+    }
+    if (files.length != _pendingCount) {
+      throw const FileSystemException('Unconfirmed recording queue changed');
+    }
     files.sort((a, b) => a.path.compareTo(b.path));
     return files;
   }
 
-  /// Шифрование полезной нагрузки: CTR-keystream на базе SHA-256 + HMAC-SHA256 целостность.
-  Uint8List _seal(Uint8List plaintext) {
-    final rng = Random.secure();
-    final iv = Uint8List.fromList(List<int>.generate(16, (_) => rng.nextInt(256)));
-    final ciphertext = _cryptPayload(_sessionKey, iv, plaintext);
-    final tag = Hmac(sha256, _sessionKey).convert([...iv, ...ciphertext]).bytes;
-    return Uint8List.fromList([...iv, ...tag, ...ciphertext]);
+  Future<Uint8List> _seal(Uint8List plaintext, String name) async {
+    final box = await _cipher.encrypt(plaintext,
+        secretKey: aead.SecretKey(_sessionKey),
+        aad: utf8.encode('recorder-v2|$sessionId|$name'));
+    return (BytesBuilder(copy: false)
+          ..add(_magic)
+          ..add(box.concatenation()))
+        .takeBytes();
   }
 
-  /// Расшифровка полезной нагрузки с проверкой подлинности HMAC.
-  Uint8List? _open(Uint8List sealed) {
+  Future<Uint8List?> _open(Uint8List sealed, String name) async {
+    if (sealed.length >= _magic.length &&
+        listEquals(Uint8List.sublistView(sealed, 0, _magic.length), _magic)) {
+      final box = aead.SecretBox.fromConcatenation(
+        Uint8List.sublistView(sealed, _magic.length),
+        nonceLength: _cipher.nonceLength,
+        macLength: _cipher.macAlgorithm.macLength,
+        copy: false,
+      );
+      final bytes = await _cipher.decrypt(box,
+          secretKey: aead.SecretKey(_sessionKey),
+          aad: utf8.encode('recorder-v2|$sessionId|$name'));
+      return Uint8List.fromList(bytes);
+    }
+    // Read-only compatibility for pending batches sealed by older clients.
     if (sealed.length < 48) return null; // 16 байт IV + 32 байта HMAC
     final iv = Uint8List.sublistView(sealed, 0, 16);
     final tag = Uint8List.sublistView(sealed, 16, 48);
     final ciphertext = Uint8List.sublistView(sealed, 48);
 
-    final expectedTag = Hmac(sha256, _sessionKey).convert([...iv, ...ciphertext]).bytes;
+    final expectedTag =
+        Hmac(sha256, _sessionKey).convert([...iv, ...ciphertext]).bytes;
     var diff = 0;
     for (var i = 0; i < 32; i++) {
       diff |= tag[i] ^ expectedTag[i];
@@ -279,8 +333,11 @@ class LinkSpoolStorage {
       final fn = lib.lookupFunction<
           ffi.Int32 Function(ffi.Pointer<Utf16>, ffi.Pointer<ffi.Uint64>,
               ffi.Pointer<ffi.Uint64>, ffi.Pointer<ffi.Uint64>),
-          int Function(ffi.Pointer<Utf16>, ffi.Pointer<ffi.Uint64>,
-              ffi.Pointer<ffi.Uint64>, ffi.Pointer<ffi.Uint64>)>('GetDiskFreeSpaceExW');
+          int Function(
+              ffi.Pointer<Utf16>,
+              ffi.Pointer<ffi.Uint64>,
+              ffi.Pointer<ffi.Uint64>,
+              ffi.Pointer<ffi.Uint64>)>('GetDiskFreeSpaceExW');
       final dirPtr = path.toNativeUtf16();
       final freeCallerPtr = calloc<ffi.Uint64>();
       final totalBytesPtr = calloc<ffi.Uint64>();
@@ -333,21 +390,26 @@ class LinkSpoolStorage {
     return free;
   }
 
-  Future<void> writeBatch(int batchIndex, Map<String, dynamic> batchData) async {
+  Future<void> writeBatch(
+      int batchIndex, Map<String, dynamic> batchData) async {
     await _ensureInitialized();
     final jsonStr = jsonEncode(batchData);
     final rawBytes = utf8.encode(jsonStr);
-    final encryptedBytes = _seal(Uint8List.fromList(rawBytes));
+    final seqStr = batchIndex.toString().padLeft(8, '0');
+    final batchName = 'batch_$seqStr.spool';
+    final encryptedBytes = await _seal(Uint8List.fromList(rawBytes), batchName);
 
     final availableFree = await _checkFreeDiskSpace();
-    if (availableFree != null && availableFree < minFreeDiskBytes) {
+    if (availableFree != null &&
+        availableFree - encryptedBytes.length < minFreeDiskBytes) {
       _debugLog.record('recorder.spool.disk_floor_reached', fields: {
         'session_id': sessionId,
         'available_bytes': availableFree,
         'min_floor_bytes': minFreeDiskBytes,
       });
       throw LinkSpoolQuotaExceededException(
-        message: 'Disk safety floor reached: available disk space is low ($availableFree bytes < $minFreeDiskBytes bytes)',
+        message:
+            'Disk safety floor reached: available disk space is low ($availableFree bytes < $minFreeDiskBytes bytes)',
         currentBytes: _currentSpoolBytes,
         maxBytes: maxSpoolBytes,
       );
@@ -367,14 +429,24 @@ class LinkSpoolStorage {
       );
     }
 
-    final seqStr = batchIndex.toString().padLeft(8, '0');
-    final tmpFile =
-        File('${storageDir.path}${Platform.pathSeparator}batch_$seqStr.tmp');
+    final nonce = Random.secure().nextInt(1 << 32);
+    final tmpFile = File(
+        '${storageDir.path}${Platform.pathSeparator}batch_$seqStr.$nonce.tmp');
     final targetFile =
-        File('${storageDir.path}${Platform.pathSeparator}batch_$seqStr.spool');
+        File('${storageDir.path}${Platform.pathSeparator}$batchName');
 
-    await tmpFile.writeAsBytes(encryptedBytes, flush: true);
-    await tmpFile.rename(targetFile.path);
+    if (await targetFile.exists()) {
+      throw const FileSystemException(
+          'Unconfirmed recording batch already exists');
+    }
+    await tmpFile.create(exclusive: true);
+    try {
+      await tmpFile.writeAsBytes(encryptedBytes, flush: true);
+      await tmpFile.rename(targetFile.path);
+    } catch (_) {
+      if (await tmpFile.exists()) await tmpFile.delete();
+      rethrow;
+    }
 
     _currentSpoolBytes += encryptedBytes.length;
     _pendingCount++;
@@ -388,9 +460,11 @@ class LinkSpoolStorage {
 
   Future<Map<String, dynamic>?> readBatch(File file) async {
     try {
+      await _ensureInitialized();
       if (!await file.exists()) return null;
       final sealedBytes = await file.readAsBytes();
-      final decryptedBytes = _open(sealedBytes);
+      final decryptedBytes =
+          await _open(sealedBytes, file.uri.pathSegments.last);
       if (decryptedBytes == null) {
         _debugLog.record('recorder.spool.tampered_or_invalid', fields: {
           'session_id': sessionId,
@@ -414,23 +488,19 @@ class LinkSpoolStorage {
   }
 
   Future<void> removeBatch(File file) async {
-    try {
-      if (await file.exists()) {
-        final len = await file.length();
-        await file.delete();
-        _currentSpoolBytes =
-            (_currentSpoolBytes - len).clamp(0, 0x7fffffffffffffff);
-        if (_pendingCount > 0) _pendingCount--;
-      }
-    } catch (_) {}
+    final len = await file.length();
+    await file.delete();
+    _currentSpoolBytes =
+        (_currentSpoolBytes - len).clamp(0, 0x7fffffffffffffff);
+    if (_pendingCount > 0) _pendingCount--;
   }
 
   Future<void> clear() async {
-    try {
-      if (await storageDir.exists()) {
-        await storageDir.delete(recursive: true);
-      }
-    } catch (_) {}
+    if (await storageDir.exists()) {
+      await storageDir.delete(recursive: true);
+    }
+    await _vault.delete(key: _keyName(storageDir));
+    if (_initialized) _sessionKey.fillRange(0, _sessionKey.length, 0);
     _currentSpoolBytes = 0;
     _pendingCount = 0;
     _initialized = false;

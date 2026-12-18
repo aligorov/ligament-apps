@@ -80,6 +80,24 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
     }
   }
 
+  String get _recordingLabel {
+    if (_call.recordingPending) {
+      return _call.isRecorded ? 'Останавливаем аудиозапись…' : 'Запрашиваем аудиозапись…';
+    }
+    if (_call.recordingFailed) {
+      return _call.isRecorded
+          ? 'Не удалось подтвердить остановку. Запись может продолжаться.'
+          : 'Не удалось запустить аудиозапись';
+    }
+    return switch (_call.recordingAudio) {
+      RecordingAudio.off => '',
+      RecordingAudio.connecting => 'Запись звонка · подключение…',
+      RecordingAudio.sending => 'Запись звонка · звук передаётся',
+      RecordingAudio.retrying => 'Запись звонка · восстанавливаем связь…',
+      RecordingAudio.unavailable => 'Запись звонка · ваш звук не передаётся',
+    };
+  }
+
   Widget _buildFullscreenCall(ThemeData theme) {
     final initials = _call.chatTitle.isNotEmpty
         ? _call.chatTitle.substring(0, 1).toUpperCase()
@@ -279,32 +297,6 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
                             ),
                           ),
                         ],
-                        if (_call.isRecorded) ...[
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: theme.colorScheme.error,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.circle, size: 8, color: Colors.white),
-                                SizedBox(width: 4),
-                                Text(
-                                  'REC',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: Colors.white,
-                                    letterSpacing: 0.5,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
                         if (!isIncoming) ...[
                           const SizedBox(width: 8),
                           FilledButton.icon(
@@ -329,6 +321,22 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
                     ),
                   ),
                   if (!hasRemoteVideo) const Divider(height: 1),
+                  if (_recordingLabel.isNotEmpty)
+                    Semantics(
+                      liveRegion: true,
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        color: theme.colorScheme.errorContainer,
+                        child: Text(
+                          _recordingLabel,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: theme.colorScheme.onErrorContainer,
+                          ),
+                        ),
+                      ),
+                    ),
 
                   // Центр: Аватар и статус (если видео нет)
                   Expanded(
@@ -498,8 +506,8 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
                                     )
                                   : null,
                               icon: Icon(_call.isRecorded ? Icons.stop_circle : Icons.fiber_manual_record),
-                              tooltip: _call.isRecorded ? 'Остановить запись разговора' : 'Включить запись разговора',
-                              onPressed: _call.toggleRecording,
+                              tooltip: _call.isRecorded ? 'Остановить аудиозапись' : 'Записать звук разговора',
+                              onPressed: _call.recordingPending ? null : _call.toggleRecording,
                             ),
                             const SizedBox(width: 12),
                           ],
@@ -667,16 +675,21 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
                                 Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    if (_call.isRecorded) ...[
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                                        decoration: BoxDecoration(
-                                          color: theme.colorScheme.error,
-                                          borderRadius: BorderRadius.circular(4),
-                                        ),
-                                        child: const Text(
-                                          'REC',
-                                          style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.white),
+                                    if (_recordingLabel.isNotEmpty) ...[
+                                      Tooltip(
+                                        message: _recordingLabel,
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                          decoration: BoxDecoration(
+                                            color: theme.colorScheme.error,
+                                            borderRadius: BorderRadius.circular(4),
+                                          ),
+                                          child: Text(
+                                            _call.recordingFailed || _call.recordingAudio == RecordingAudio.unavailable
+                                                ? 'REC !'
+                                                : _call.recordingAudio == RecordingAudio.sending ? 'REC' : 'REC…',
+                                            style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: theme.colorScheme.onError),
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(width: 4),

@@ -317,7 +317,7 @@ class _LinkHostOverlayState extends State<LinkHostOverlay>
                                   fontWeight: FontWeight.w700)),
                           const SizedBox(height: 4),
                           Text(
-                              '${state.operatorName.isNotEmpty ? state.operatorName : "Оператор"} · ${state.accessMode == 'control' ? 'Управление' : 'Просмотр'}${isUnattended ? " (без кода)" : ""}${state.recordingEnabled ? " · ⏺ Запись сессии" : ""}',
+                              '${state.operatorName.isNotEmpty ? state.operatorName : "Оператор"} · ${state.accessMode == 'control' ? 'Управление' : 'Просмотр'}${isUnattended ? " (без кода)" : ""}${state.recordingEnabled ? " · ⏺ Запись сессии" : state.recordingInterrupted ? " · Запись остановлена" : ""}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(

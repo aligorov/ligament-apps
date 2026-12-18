@@ -1440,6 +1440,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   s.ownerScreenBannerTitle,
                   style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
                 ),
+                if (support.screenRecording != ScreenRecording.off)
+                  _recordingNotice(auth),
                 const SizedBox(height: 2),
                 Text(
                   isConnecting
@@ -1469,6 +1471,29 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _recordingNotice(AuthState auth) {
+    final ru = auth.isRu;
+    final text = switch (auth.support.screenRecording) {
+      ScreenRecording.waiting => ru ? 'Запись экрана · ждём подтверждения' : 'Screen recording · waiting for confirmation',
+      ScreenRecording.recording => ru ? 'Ведётся запись экрана' : 'Screen recording is on',
+      ScreenRecording.gap => ru ? 'Запись экрана с пропусками' : 'Screen recording has gaps',
+      ScreenRecording.unavailable => ru ? 'Запись экрана недоступна' : 'Screen recording unavailable',
+      ScreenRecording.off => '',
+    };
+    final colors = Theme.of(context).colorScheme;
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        margin: const EdgeInsets.only(top: 4, bottom: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        decoration: BoxDecoration(
+          color: colors.errorContainer, borderRadius: BorderRadius.circular(6),
+        ),
+        child: Text(text, style: TextStyle(color: colors.onErrorContainer, fontSize: 11, fontWeight: FontWeight.w600)),
       ),
     );
   }
@@ -1574,6 +1599,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     fontSize: 13,
                   ),
                 ),
+                if (support.screenRecording != ScreenRecording.off)
+                  _recordingNotice(auth),
                 const SizedBox(height: 2),
                 Text(
                   isActive

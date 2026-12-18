@@ -220,6 +220,7 @@ class LinkRecordingConfig {
     this.ingestUrl = '',
     this.ingestToken = '',
     this.epoch = 1,
+    this.highWatermarkSeq = 0,
     this.leaseTtl = const Duration(seconds: 45),
     this.maxAckLag = const Duration(seconds: 30),
     this.maxQueueBytes = 64 * 1024 * 1024,
@@ -239,6 +240,7 @@ class LinkRecordingConfig {
   final String ingestUrl;
   final String ingestToken;
   final int epoch;
+  final int highWatermarkSeq;
   final Duration leaseTtl;
   final Duration maxAckLag;
   final int maxQueueBytes;
@@ -265,7 +267,8 @@ class LinkRecordingConfig {
     switch (profile) {
       case 'high_fidelity':
       case 'detailed':
-        return const Duration(milliseconds: 200); // Реакция на ввод до 5 кадров/сек
+        return const Duration(
+            milliseconds: 200); // Реакция на ввод до 5 кадров/сек
       case 'low_bandwidth':
       case 'eco':
         return const Duration(seconds: 3);
@@ -293,7 +296,8 @@ class LinkRecordingConfig {
     switch (profile) {
       case 'high_fidelity':
       case 'detailed':
-        return const Duration(milliseconds: 250); // Быстрый сброс батчей при 5 fps
+        return const Duration(
+            milliseconds: 250); // Быстрый сброс батчей при 5 fps
       case 'low_bandwidth':
       case 'eco':
         return const Duration(seconds: 2);
@@ -315,6 +319,13 @@ class LinkRecordingConfig {
     final mode = raw['effective_mode'] is String
         ? raw['effective_mode'] as String
         : (enabled ? 'record_only' : 'exclude');
+    if (mode != 'record_only' && mode != 'record+AI') {
+      return const LinkRecordingConfig();
+    }
+    final highWatermark = raw['high_watermark_seq'] ?? 0;
+    if (highWatermark is! int || highWatermark < 0) {
+      throw const FormatException('Invalid Recorder sequence');
+    }
     final leaseSec = raw['lease_ttl_seconds'] is int
         ? (raw['lease_ttl_seconds'] as int).clamp(10, 300)
         : 45;
@@ -328,7 +339,8 @@ class LinkRecordingConfig {
     final maxSpoolBytes = raw['max_spool_bytes'] is int
         ? raw['max_spool_bytes'] as int
         : 1024 * 1024 * 1024;
-    final rawProfile = raw['profile']?.toString().trim().toLowerCase() ?? 'balanced';
+    final rawProfile =
+        raw['profile']?.toString().trim().toLowerCase() ?? 'balanced';
     final profile = (rawProfile == 'high_fidelity' || rawProfile == 'detailed')
         ? 'high_fidelity'
         : (rawProfile == 'low_bandwidth' || rawProfile == 'eco')
@@ -338,14 +350,15 @@ class LinkRecordingConfig {
       contractVersion: raw['contract_version']?.toString() ?? 'v1',
       enabled: enabled && mode != 'exclude',
       mandatory: enabled && mandatory && mode != 'exclude',
-      requireFirstFrame:
-          enabled && (raw['require_first_frame'] == true || mandatory),
+      requireFirstFrame: enabled && (raw['require_first_frame'] == true ||
+          (mandatory && failurePolicy == 'strict')),
       effectiveMode: mode,
       aiAllowed: raw['ai_allowed'] == true && mode == 'record+AI',
       policyReason: raw['policy_reason']?.toString() ?? '',
       ingestUrl: raw['ingest_url']?.toString() ?? '',
       ingestToken: raw['ingest_token']?.toString() ?? '',
       epoch: raw['epoch'] is int ? (raw['epoch'] as int) : 1,
+      highWatermarkSeq: highWatermark,
       leaseTtl: Duration(seconds: leaseSec),
       maxAckLag: Duration(seconds: lagSec),
       failurePolicy: failurePolicy,
@@ -408,6 +421,8 @@ class LinkHostRecorder {
     required this.config,
     LinkRecorderBatchSender? sendBatch,
     this.onMandatoryViolation,
+    this.onAccessRevoked,
+    this.onFirstFrameAcked,
     LinkSpoolStorage? spool,
     DateTime Function()? clock,
     Stopwatch? leaseStopwatch,
@@ -418,6 +433,7 @@ class LinkHostRecorder {
             (config.spoolEnabled
                 ? LinkSpoolStorage(
                     sessionId: sessionId,
+                    epoch: config.epoch,
                     maxSpoolBytes: config.maxSpoolBytes,
                     debugLog: debugLog,
                   )
@@ -433,6 +449,7 @@ class LinkHostRecorder {
                   batch,
                   debugLog: debugLog,
                 )) {
+    _nextSeq = _ackedSeq = config.highWatermarkSeq;
     if (sessionId.toLowerCase().startsWith('link_')) {
       throw const FormatException(
         'Temporary link_<agentId> identifier is forbidden for Recorder archive',
@@ -442,6 +459,9 @@ class LinkHostRecorder {
 
   final LinkSpoolStorage? spool;
   int _spoolBatchIndex = 0;
+  bool _spoolRestored = false;
+  bool _completed = false;
+  bool _captureMissing = false;
 
   bool get isThrottled => _queuedBytes >= (config.maxQueueBytes ~/ 2);
 
@@ -457,7 +477,6 @@ class LinkHostRecorder {
     _sharedHttpClient = null;
   }
 
-  @visibleForTesting
   static bool isSecureIngestUri(Uri? uri) {
     if (uri == null) return false;
     final scheme = uri.scheme.toLowerCase();
@@ -642,8 +661,18 @@ class LinkHostRecorder {
       if (decoded is! Map) {
         throw const FormatException('Invalid Recorder ACK JSON');
       }
-      if (decoded['ack_high_watermark_seq'] == null ||
-          decoded['ack_high_watermark_seq'] is! num) {
+      if (decoded['session_id'] is! String ||
+          decoded['session_id'] != batch['session_id'] ||
+          decoded['epoch'] is! int ||
+          decoded['epoch'] != batch['epoch'] ||
+          (decoded['status'] != null && decoded['status'] != 'ok') ||
+          decoded['first_frame_acked'] is! bool ||
+          (decoded['lease_ttl_ms'] != null &&
+              decoded['lease_ttl_ms'] is! int)) {
+        throw const FormatException('Invalid Recorder ACK identity or status');
+      }
+      if (decoded['ack_high_watermark_seq'] is! int ||
+          (decoded['ack_high_watermark_seq'] as int) < 0) {
         throw const FormatException(
             'Recorder ACK missing required ack_high_watermark_seq');
       }
@@ -661,7 +690,7 @@ class LinkHostRecorder {
           : null;
       diagnostic('recorder.http', 'validated');
       return LinkRecorderBatchAck(
-        ackHighWatermarkSeq: (decoded['ack_high_watermark_seq'] as num).toInt(),
+        ackHighWatermarkSeq: decoded['ack_high_watermark_seq'] as int,
         firstFrameAcked: decoded['first_frame_acked'] == true,
         leaseExpiresAt: leaseExpiresAt,
         leaseTtlMs: leaseTtlMs,
@@ -744,6 +773,8 @@ class LinkHostRecorder {
   final LinkRecordingConfig config;
   final LinkRecorderBatchSender sendBatch;
   final void Function(String reason)? onMandatoryViolation;
+  final void Function()? onAccessRevoked;
+  final void Function()? onFirstFrameAcked;
   final DateTime Function() _clock;
   final DebugLogService _debugLog;
   DateTime _startedAt;
@@ -767,6 +798,7 @@ class LinkHostRecorder {
   int _queuedBytes = 0;
   int _nextSeq = 0;
   int _ackedSeq = 0;
+  int? _firstLocalFrameSeq;
   bool _firstFrameAcked = false;
   DateTime? _lastAckAt;
   DateTime? _noProgressSince;
@@ -775,6 +807,8 @@ class LinkHostRecorder {
   DateTime? _desktopGraceUntil;
   Timer? _flushTimer;
   bool _stopped = false;
+  bool _accessRevoked = false;
+  bool get acceptingFrames => config.enabled && !_stopped;
   bool _sessionEndedRecorded = false;
   bool _tailFlushed = true;
   Future<bool>? _activeFlush;
@@ -859,6 +893,7 @@ class LinkHostRecorder {
   final Duration _stopFlushTimeout;
 
   Future<bool> stop({String reason = ''}) async {
+    if (_completed) return true;
     if (_activeStop != null) return await _activeStop!;
     final stopping = _stop(reason);
     _activeStop = stopping;
@@ -878,6 +913,7 @@ class LinkHostRecorder {
   }
 
   Future<bool> _stop(String reason) async {
+    if (_accessRevoked) return false;
     _stopWatch = Stopwatch()..start();
     _stopped = true;
     _flushTimer?.cancel();
@@ -920,11 +956,13 @@ class LinkHostRecorder {
       while (_pendingFrames.isNotEmpty ||
           _pendingEvents.isNotEmpty ||
           _droppedFrames > 0 ||
-          _droppedEvents > 0) {
+          _droppedEvents > 0 ||
+          (spool?.hasPendingChunks ?? false)) {
         final before = _pendingFrames.length + _pendingEvents.length;
+        final diskBefore = spool?.currentSpoolBytes ?? 0;
         final ok = await _serializedFlush().timeout(_remainingStopTime());
         final after = _pendingFrames.length + _pendingEvents.length;
-        if (!ok || after >= before) break;
+        if (!ok || (after >= before && (spool?.currentSpoolBytes ?? 0) >= diskBefore)) break;
       }
     } on TimeoutException catch (error) {
       _snapshot('recorder.stop.timeout', error: error, fields: {
@@ -944,25 +982,43 @@ class LinkHostRecorder {
         _droppedFrames == 0 &&
         _droppedEvents == 0 &&
         (spool == null || !spool!.hasPendingChunks);
-    _snapshot('recorder.stop',
-        fields: {'result': isTailFlushed ? 'tail_flushed' : 'tail_lost'});
     if (_tailFlushed && config.ingestUrl.isNotEmpty) {
-      unawaited(_notifyComplete(reason.isNotEmpty ? reason : 'normal'));
+      try {
+        _tailFlushed = await _notifyComplete(reason.isNotEmpty ? reason : 'normal')
+            .timeout(_remainingStopTime());
+      } catch (error) {
+        _tailFlushed = false;
+        _snapshot('recorder.complete.failed', error: error);
+      }
     }
+    _completed = isTailFlushed;
+    if (_completed && spool != null) {
+      try {
+        await spool!.releaseConfirmedKey();
+      } catch (error) {
+        _snapshot('recorder.spool.cleanup_failed', error: error);
+      }
+    }
+    _snapshot('recorder.stop',
+        fields: {'result': _completed ? 'tail_flushed' : 'unconfirmed'});
     return isTailFlushed;
   }
 
-  Future<void> _notifyComplete(String reason) async {
+  Future<bool> _notifyComplete(String reason) async {
+    final url = Uri.tryParse(config.ingestUrl);
+    if (url == null || !isSecureIngestUri(url) || !url.path.endsWith('/batch')) {
+      return false;
+    }
+    final uri = url.replace(path: url.path.replaceFirst(RegExp(r'/batch$'), '/complete'));
+    HttpClientRequest? request;
     try {
-      final completeUrl = config.ingestUrl.replaceAll('/batch', '/complete');
-      final uri = Uri.tryParse(completeUrl);
-      if (uri == null) return;
       final httpClient = _getSharedClient();
-      final request = await httpClient.postUrl(uri).timeout(const Duration(seconds: 4));
+      request = await httpClient.postUrl(uri).timeout(_remainingStopTime());
       request.followRedirects = false;
       request.headers.contentType = ContentType.json;
       if (config.ingestToken.isNotEmpty) {
-        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${config.ingestToken}');
+        request.headers.set(
+            HttpHeaders.authorizationHeader, 'Bearer ${config.ingestToken}');
       }
       final payload = jsonEncode({
         'epoch': config.epoch,
@@ -970,9 +1026,18 @@ class LinkHostRecorder {
         'reason': reason,
       });
       request.add(utf8.encode(payload));
-      final response = await request.close().timeout(const Duration(seconds: 4));
-      await response.drain();
-    } catch (_) {}
+      final response = await request.close().timeout(_remainingStopTime());
+      final body = await _readAckBody(response, _remainingStopTime());
+      if (response.statusCode != HttpStatus.ok) return false;
+      final decoded = jsonDecode(body);
+      return decoded is Map<String, dynamic> &&
+          decoded['ok'] == true &&
+          (decoded['session_id'] == null || decoded['session_id'] == sessionId) &&
+          (decoded['epoch'] == null || decoded['epoch'] == config.epoch);
+    } catch (_) {
+      request?.abort();
+      rethrow;
+    }
   }
 
   /// Очищает команду управления от печатных символов, паролей и текста буфера обмена (Раздел 4.2).
@@ -1161,45 +1226,142 @@ class LinkHostRecorder {
   }
 
   Future<void>? _activeSpill;
+  bool _spillRequested = false;
 
   Future<void> _spillToSpool() {
     if (_activeSpill != null) return _activeSpill!;
     if (_stopped || spool == null) return Future.value();
+    if (_activeFlush != null) {
+      _spillRequested = true;
+      return Future.value();
+    }
     final spilling = _doSpillToSpool();
     _activeSpill = spilling;
     return spilling.whenComplete(() => _activeSpill = null);
   }
 
+  // Both transports must preserve a single sequence across frames and events.
+  (
+    Map<String, dynamic>,
+    List<Map<String, dynamic>>,
+    List<Map<String, dynamic>>,
+    int
+  ) _selectBatch(int upperSeq) {
+    final batchFrames = <Map<String, dynamic>>[];
+    final batchEvents = <Map<String, dynamic>>[];
+    final batch = {
+      'session_id': sessionId,
+      'epoch': config.epoch,
+      'lease_ttl_seconds': config.leaseTtl.inSeconds,
+      'frames': batchFrames,
+      'events': batchEvents,
+    };
+    var currentBatchBytes = _jsonBytes(batch);
+    var frameIndex = 0;
+    var eventIndex = 0;
+    while (true) {
+      final frame = frameIndex < _pendingFrames.length &&
+              (_pendingFrames[frameIndex]['seq'] as int) <= upperSeq
+          ? _pendingFrames[frameIndex]
+          : null;
+      final event = eventIndex < _pendingEvents.length &&
+              (_pendingEvents[eventIndex]['seq'] as int) <= upperSeq
+          ? _pendingEvents[eventIndex]
+          : null;
+      if (frame == null && event == null) break;
+      final isFrame = frame != null &&
+          (event == null || (frame['seq'] as int) < (event['seq'] as int));
+      final item = isFrame ? frame : event;
+      final selected = isFrame ? batchFrames : batchEvents;
+      if (selected.length >= (isFrame ? maxBatchFrames : maxBatchEvents)) break;
+      final nextBytes =
+          currentBatchBytes + _jsonBytes(item!) + (selected.isEmpty ? 0 : 1);
+      if (nextBytes > maxBatchBytes) {
+        // The Core 20 MiB proxy can carry one supported <=8 MiB raw frame.
+        // Never append events or other frames to that exceptional batch.
+        if (batchFrames.isEmpty &&
+            batchEvents.isEmpty &&
+            isFrame &&
+            const {'jpeg', 'png', 'webp', 'bmp'}.contains(item['codec']) &&
+            nextBytes <= 20 * 1024 * 1024) {
+          selected.add(item);
+          currentBatchBytes = nextBytes;
+        }
+        break;
+      }
+      selected.add(item);
+      currentBatchBytes = nextBytes;
+      if (isFrame) {
+        frameIndex++;
+      } else {
+        eventIndex++;
+      }
+    }
+
+    return (batch, batchFrames, batchEvents, currentBatchBytes);
+  }
+
+  void _afterRemoval() {
+    if (_gapMarker != null && !_pendingEvents.contains(_gapMarker)) {
+      _gapMarker = null;
+      _gapMarkerFrozen = false;
+    }
+    _recalculateQueuedBytes();
+    _materializeLossMarker();
+  }
+
+  // Rediscover the previous host's last sealed batch before assigning a disk
+  // file number or uploading new in-memory events from the same epoch.
+  Future<void> _restoreSpool() async {
+    final storage = spool;
+    if (storage == null || _spoolRestored) return;
+    if (await storage.storageDir.exists()) {
+      final files = await storage.getPendingBatches();
+      if (files.isNotEmpty) {
+        final batch = await storage.readBatch(files.last);
+        final name = RegExp(r'batch_(\d+)\.spool$').firstMatch(files.last.path);
+        if (name == null || batch == null ||
+            batch['session_id'] != sessionId || batch['epoch'] != config.epoch) {
+          throw const FormatException('Unconfirmed batch belongs to another epoch or cannot be read');
+        }
+        _spoolBatchIndex = int.parse(name.group(1)!);
+        var last = 0;
+        for (final key in ['frames', 'events']) {
+          for (final item in batch[key] as List) {
+            final seq = item['seq'] as int;
+            if (seq > last) last = seq;
+          }
+        }
+        if (last <= 0) throw const FormatException('Empty recording batch');
+        final delta = last - config.highWatermarkSeq;
+        if (delta > 0) {
+          for (final item in _pendingFrames.followedBy(_pendingEvents)) {
+            item['seq'] = (item['seq'] as int) + delta;
+          }
+          _nextSeq += delta;
+          if (_firstLocalFrameSeq != null) {
+            _firstLocalFrameSeq = _firstLocalFrameSeq! + delta;
+          }
+          _recalculateQueuedBytes();
+        }
+      }
+    }
+    _spoolRestored = true;
+  }
+
   Future<void> _doSpillToSpool() async {
     try {
+      await _restoreSpool();
       while (_pendingFrames.isNotEmpty || _pendingEvents.isNotEmpty) {
-        final batchFrames = <Map<String, dynamic>>[];
-        final batchEvents = <Map<String, dynamic>>[];
-        var spilledBytes = 0;
-
-        while (_pendingFrames.isNotEmpty && batchFrames.length < maxBatchFrames) {
-          final frame = _pendingFrames.removeAt(0);
-          batchFrames.add(frame);
-          spilledBytes += _jsonBytes(frame);
-        }
-        while (_pendingEvents.isNotEmpty && batchEvents.length < maxBatchEvents) {
-          final event = _pendingEvents.removeAt(0);
-          batchEvents.add(event);
-          spilledBytes += _jsonBytes(event);
-        }
-
+        final (batch, batchFrames, batchEvents, spilledBytes) =
+            _selectBatch(_nextSeq);
         if (batchFrames.isEmpty && batchEvents.isEmpty) break;
-        _queuedBytes = (_queuedBytes - spilledBytes).clamp(0, 0x7fffffffffffffff);
-
-        final batch = {
-          'session_id': sessionId,
-          'epoch': config.epoch,
-          'lease_ttl_seconds': config.leaseTtl.inSeconds,
-          'frames': batchFrames,
-          'events': batchEvents,
-        };
-
+        if (_gapMarker != null) _gapMarkerFrozen = true;
+        // Do not release the in-memory prefix until the atomic rename succeeds.
         await spool!.writeBatch(++_spoolBatchIndex, batch);
+        _pendingFrames.removeRange(0, batchFrames.length);
+        _pendingEvents.removeRange(0, batchEvents.length);
+        _afterRemoval();
         _snapshot('recorder.spool.buffered', fields: {
           'batch_index': _spoolBatchIndex,
           'frames': batchFrames.length,
@@ -1281,6 +1443,16 @@ class LinkHostRecorder {
   bool _fitsDataQueue(int bytes) =>
       _queuedBytes + bytes <= config.maxQueueBytes - _queueControlReserveBytes;
 
+  void captureUnavailable(String monitorId) {
+    if (!config.enabled || _stopped || _captureMissing) return;
+    _captureMissing = true;
+    _lastFramePayload = null;
+    _lastMonitorId = null;
+    enqueueFrame(frameKind: 'capture_unavailable', monitorId: monitorId,
+        payload: Uint8List(0), width: 0, height: 0, codec: 'png');
+    _appendLifecycle('capture_unavailable', {'monitor_id': monitorId});
+  }
+
   /// Добавляет кадр в ограниченную очередь (Инвариант 7, 8, 9).
   /// Для периодических снимков (`periodic`) пропускает дубликаты, если экран не изменился.
   bool enqueueFrame({
@@ -1295,8 +1467,8 @@ class LinkHostRecorder {
     if (frameKind == 'periodic' &&
         _lastFramePayload != null &&
         _lastMonitorId == monitorId &&
-        (_bytesEqual(_lastFramePayload!, payload) || isThrottled)) {
-      // Экран находится в состоянии покоя (простой) или активен троттлинг очереди — не засоряем архив избыточными кадрами.
+        _bytesEqual(_lastFramePayload!, payload)) {
+      // Suppress exact repeats only. An overflow must leave a gap marker.
       return true;
     }
     final frame = <String, dynamic>{
@@ -1321,6 +1493,10 @@ class LinkHostRecorder {
       return false;
     }
     frame['payload_base64'] = base64Encode(payload);
+    if (payload.isNotEmpty) {
+      _captureMissing = false;
+      _firstLocalFrameSeq ??= _nextSeq + 1;
+    }
     _lastFramePayload = Uint8List.fromList(payload);
     _lastMonitorId = monitorId;
     _nextSeq++;
@@ -1365,6 +1541,15 @@ class LinkHostRecorder {
     return await _serializedFlush();
   }
 
+  /// A previous host's frame or an ACK for lifecycle events alone cannot
+  /// authorize a new desktop stream. Wait for the current host's own image.
+  Future<bool> confirmFirstScreenFrame() async {
+    if (_firstLocalFrameSeq == null || _stopped) return false;
+    if (_activeFlush != null) await _activeFlush;
+    if (!_firstFrameAcked && !_stopped) await _serializedFlush();
+    return !_stopped && _firstFrameAcked;
+  }
+
   Future<bool> _serializedFlush() async {
     if (_activeFlush != null) return await _activeFlush!;
     final f = _flushCycle();
@@ -1373,6 +1558,10 @@ class LinkHostRecorder {
       return await f;
     } finally {
       _activeFlush = null;
+      if (_spillRequested) {
+        _spillRequested = false;
+        await _spillToSpool();
+      }
     }
   }
 
@@ -1381,8 +1570,62 @@ class LinkHostRecorder {
       _pendingEvents.where((e) => (e['seq'] as int) <= upperSeq).length;
 
   Future<bool> _flushCycle() async {
+    if (_accessRevoked) return false;
     if (_activeSpill != null) {
       await _activeSpill;
+    }
+    if (spool != null && !_spoolRestored) await _restoreSpool();
+    if (config.ingestUrl.isNotEmpty &&
+        (config.mandatory || config.requireFirstFrame)) {
+      final uri = Uri.tryParse(config.ingestUrl);
+      if (uri == null || !isSecureIngestUri(uri)) {
+        _triggerMandatoryStop('recorder_insecure_ingest');
+        return false;
+      }
+    }
+
+    if (spool != null && spool!.hasPendingChunks) {
+      // An incomplete disk prefix always blocks newer batches, including RAM.
+      final files = await spool!.getPendingBatches();
+      for (final file in files.take(_maxFlushBatches)) {
+        if (_stopWatch != null && _stopWatch!.elapsed >= _stopFlushTimeout) {
+          return false;
+        }
+        try {
+          final batch = await spool!.readBatch(file);
+          if (batch == null ||
+              batch['session_id'] != sessionId ||
+              batch['epoch'] != config.epoch) {
+            throw const FormatException('Unreadable or mismatched spool batch');
+          }
+          var last = 0;
+          for (final key in ['frames', 'events']) {
+            for (final item in batch[key] as List) {
+              final seq = item['seq'] as int;
+              if (seq > last) last = seq;
+            }
+          }
+          if (last <= 0) throw const FormatException('Empty spool batch');
+          final timer = Stopwatch()..start();
+          final ack = await sendBatch(batch);
+          if (ack.ackHighWatermarkSeq < last) {
+            _noProgressSince ??= _clock().toUtc();
+            _snapshot('recorder.spool.unconfirmed', fields: {'seq': last});
+            return _checkLeaseAndLag(_clock().toUtc());
+          }
+          if (!_acceptAck(ack, timer.elapsed)) return false;
+          await spool!.removeBatch(file);
+          if (await file.exists()) return false;
+          _noProgressSince = null;
+          _snapshot('recorder.spool.drained', fields: {'seq': last});
+        } catch (error) {
+          if (_stopIfAccessRevoked(error)) return false;
+          _noProgressSince ??= _clock().toUtc();
+          _snapshot('recorder.spool.drain_retry', error: error);
+          return _checkLeaseAndLag(_clock().toUtc());
+        }
+      }
+      if (spool!.hasPendingChunks) return _checkLeaseAndLag(_clock().toUtc());
     }
     _materializeLossMarker();
     final upperSeq = _nextSeq;
@@ -1397,8 +1640,7 @@ class LinkHostRecorder {
       if (!ok) return false;
       final after = _snapshotCount(upperSeq);
       if (after < before) _noProgressSince = null;
-      final hasSpooledChunks = spool != null && spool!.hasPendingChunks;
-      if (!hasSpooledChunks && (before == 0 || after == 0 || after >= before)) {
+      if (before == 0 || after == 0 || after >= before) {
         if (before > 0 && after >= before) {
           _noProgressSince ??= _clock().toUtc();
           _snapshot('recorder.batch.no_progress', fields: {'result': 'retry'});
@@ -1412,111 +1654,46 @@ class LinkHostRecorder {
     return true;
   }
 
+  bool _acceptAck(LinkRecorderBatchAck ack, Duration rtt) {
+    if (ack.ackHighWatermarkSeq < _ackedSeq) {
+      throw FormatException(
+        'Recorder ACK high watermark sequence cannot decrease (was $_ackedSeq, got ${ack.ackHighWatermarkSeq})',
+      );
+    }
+    final now = _clock().toUtc();
+    if (ack.leaseTtlMs == null &&
+        config.mandatory &&
+        config.contractVersion != 'v1') {
+      throw const FormatException(
+          'Recorder ACK missing required lease_ttl_ms in mandatory mode');
+    }
+    final remaining = ack.leaseTtlMs == null
+        ? ack.leaseExpiresAt.toUtc().difference(now)
+        : Duration(milliseconds: ack.leaseTtlMs!) - rtt;
+    if (remaining <= Duration.zero) {
+      _leaseTtl = Duration.zero;
+      _triggerMandatoryStop('recorder_lease_expired');
+      return false;
+    }
+    _leaseTtl = remaining;
+    _leaseStopwatch
+      ..reset()
+      ..start();
+    _lastAckAt = now;
+    _ackedSeq = ack.ackHighWatermarkSeq;
+    if (_firstLocalFrameSeq != null && _ackedSeq >= _firstLocalFrameSeq! &&
+        ack.firstFrameAcked && !_firstFrameAcked) {
+      _firstFrameAcked = true;
+      onFirstFrameAcked?.call();
+    }
+    return true;
+  }
+
   Future<bool> _flushInternal(int upperSeq) async {
     final now = _clock().toUtc();
 
-    if (config.ingestUrl.isNotEmpty &&
-        (config.mandatory || config.requireFirstFrame)) {
-      final uri = Uri.tryParse(config.ingestUrl);
-      if (uri == null || !isSecureIngestUri(uri)) {
-        _triggerMandatoryStop('recorder_insecure_ingest');
-        return false;
-      }
-    }
-
-    if (spool != null && spool!.hasPendingChunks) {
-      final pendingFiles = await spool!.getPendingBatches();
-      for (final file in pendingFiles) {
-        final spooledBatch = await spool!.readBatch(file);
-        if (spooledBatch != null) {
-          try {
-            final ack = await sendBatch(spooledBatch);
-            if (ack.ackHighWatermarkSeq > 0) {
-              await spool!.removeBatch(file);
-              _snapshot('recorder.spool.drained', fields: {'file': file.path});
-            } else {
-              _snapshot('recorder.spool.unconfirmed', fields: {'file': file.path});
-            }
-
-            // Обновляем Lease и ACK состояние на основе ответа на батч спула
-            final ackNow = _clock().toUtc();
-            _lastAckAt = ackNow;
-            if (ack.leaseTtlMs != null && ack.leaseTtlMs! > 0) {
-              _leaseTtl = Duration(milliseconds: ack.leaseTtlMs!);
-            } else if (ack.leaseExpiresAt.isAfter(ackNow)) {
-              _leaseTtl = ack.leaseExpiresAt.difference(ackNow);
-            }
-            _leaseStopwatch.reset();
-            _leaseStopwatch.start();
-            if (ack.ackHighWatermarkSeq > _ackedSeq) {
-              _ackedSeq = ack.ackHighWatermarkSeq;
-            }
-            _firstFrameAcked = true;
-          } catch (error) {
-            _snapshot('recorder.spool.drain_retry', error: error);
-            // Прерываем флаш: нельзя отправлять свежие кадры из памяти вперед старых со спула.
-            // Статус здоровья определяется допустимым лагом и арендой.
-            return _checkLeaseAndLag(now);
-          }
-        } else {
-          await spool!.removeBatch(file);
-        }
-        // Отправляем максимум 1 батч спула за цикл флаша, чтобы не забивать WebRTC полосу
-        break;
-      }
-    }
-
-    final batchFrames = <Map<String, dynamic>>[];
-    final batchEvents = <Map<String, dynamic>>[];
-    final batch = {
-      'session_id': sessionId,
-      'epoch': config.epoch,
-      'lease_ttl_seconds': config.leaseTtl.inSeconds,
-      'frames': batchFrames,
-      'events': batchEvents,
-    };
-    var currentBatchBytes = _jsonBytes(batch);
-    var frameIndex = 0;
-    var eventIndex = 0;
-    while (true) {
-      final frame = frameIndex < _pendingFrames.length &&
-              (_pendingFrames[frameIndex]['seq'] as int) <= upperSeq
-          ? _pendingFrames[frameIndex]
-          : null;
-      final event = eventIndex < _pendingEvents.length &&
-              (_pendingEvents[eventIndex]['seq'] as int) <= upperSeq
-          ? _pendingEvents[eventIndex]
-          : null;
-      if (frame == null && event == null) break;
-      final isFrame = frame != null &&
-          (event == null || (frame['seq'] as int) < (event['seq'] as int));
-      final item = isFrame ? frame : event;
-      final selected = isFrame ? batchFrames : batchEvents;
-      if (selected.length >= (isFrame ? maxBatchFrames : maxBatchEvents)) break;
-      final nextBytes =
-          currentBatchBytes + _jsonBytes(item!) + (selected.isEmpty ? 0 : 1);
-      if (nextBytes > maxBatchBytes) {
-        // The Core 20 MiB proxy can carry one supported <=8 MiB raw frame.
-        // Never append events or other frames to that exceptional batch.
-        if (batchFrames.isEmpty &&
-            batchEvents.isEmpty &&
-            isFrame &&
-            const {'jpeg', 'png', 'webp', 'bmp'}.contains(item['codec']) &&
-            nextBytes <= 20 * 1024 * 1024) {
-          selected.add(item);
-          currentBatchBytes = nextBytes;
-        }
-        break;
-      }
-      selected.add(item);
-      currentBatchBytes = nextBytes;
-      if (isFrame) {
-        frameIndex++;
-      } else {
-        eventIndex++;
-      }
-    }
-
+    final (batch, batchFrames, batchEvents, currentBatchBytes) =
+        _selectBatch(upperSeq);
     if (batchFrames.isEmpty && batchEvents.isEmpty) {
       final needsLeaseKeepalive = _lastAckAt != null
           ? now.difference(_lastAckAt!) >= const Duration(seconds: 10)
@@ -1548,48 +1725,11 @@ class LinkHostRecorder {
         'result': 'received'
       });
 
-      if (ack.ackHighWatermarkSeq > 0 && ack.ackHighWatermarkSeq < _ackedSeq) {
-        throw FormatException(
-          'Recorder ACK high watermark sequence cannot decrease (was $_ackedSeq, got ${ack.ackHighWatermarkSeq})',
-        );
+      if (ack.ackHighWatermarkSeq == 0 &&
+          (batchFrames.isNotEmpty || batchEvents.isNotEmpty)) {
+        return _checkLeaseAndLag(_clock().toUtc());
       }
-      if (ack.ackHighWatermarkSeq > _ackedSeq) {
-        _ackedSeq = ack.ackHighWatermarkSeq;
-      }
-      if (ack.firstFrameAcked) {
-        _firstFrameAcked = true;
-      }
-      _lastAckAt = _clock().toUtc();
-      final ackNow = _lastAckAt!;
-
-      if (ack.leaseTtlMs != null) {
-        final serverTtlMs = ack.leaseTtlMs!;
-        if (serverTtlMs <= 0) {
-          _leaseTtl = Duration.zero;
-          _triggerMandatoryStop('recorder_lease_expired');
-          return false;
-        } else {
-          // Безопасный консервативный deadline с вычетом полного RTT
-          final remainingMs = serverTtlMs - rtt.inMilliseconds;
-          if (remainingMs <= 0) {
-            _leaseTtl = Duration.zero;
-            _triggerMandatoryStop('recorder_lease_expired');
-            return false;
-          }
-          _leaseTtl = Duration(milliseconds: remainingMs);
-        }
-      } else if (config.mandatory && config.contractVersion != 'v1') {
-        throw const FormatException(
-            'Recorder ACK missing required lease_ttl_ms in mandatory mode');
-      } else {
-        final expiresAt = ack.leaseExpiresAt.toUtc();
-        _leaseTtl = expiresAt.isAfter(ackNow)
-            ? expiresAt.difference(ackNow)
-            : Duration.zero;
-      }
-      _leaseStopwatch.reset();
-      _leaseStopwatch.start();
-
+      if (!_acceptAck(ack, rtt)) return false;
       // Удаляем только подтверждённые сервером элементы, которые реально отправлялись
       // в текущем пакете (seq <= ackHighWatermarkSeq && in inFlightFrameSeqs),
       // чтобы не потерять кадры и события, упавшие в очередь во время HTTP-запроса (LR-03, ULR-02).
@@ -1604,12 +1744,7 @@ class LinkHostRecorder {
             (e['seq'] as int) <= _ackedSeq);
       }
 
-      if (_gapMarker != null && !_pendingEvents.contains(_gapMarker)) {
-        _gapMarker = null;
-        _gapMarkerFrozen = false;
-      }
-      _recalculateQueuedBytes();
-      _materializeLossMarker();
+      _afterRemoval();
       _snapshot('recorder.batch.ack_validated',
           fields: {'rtt_ms': rtt.inMilliseconds, 'result': 'validated'});
 
@@ -1640,6 +1775,7 @@ class LinkHostRecorder {
         },
         'result': 'failed'
       });
+      if (_stopIfAccessRevoked(e)) return false;
       if (e is FormatException) {
         if (e.message.contains('recorder_insecure_ingest')) {
           _triggerMandatoryStop('recorder_insecure_ingest');
@@ -1649,6 +1785,23 @@ class LinkHostRecorder {
       }
       return _checkLeaseAndLag(now);
     }
+  }
+
+  bool _stopIfAccessRevoked(Object error) {
+    if (error is! LinkRecorderHttpException ||
+        !const {401, 403, 410}.contains(error.statusCode)) {
+      return false;
+    }
+    if (_accessRevoked) return true;
+    _stopped = true;
+    _accessRevoked = true;
+    _tailFlushed = false;
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _lastFramePayload = null;
+    onAccessRevoked?.call();
+    if (config.isStrict) onMandatoryViolation?.call('recorder_access_revoked');
+    return true;
   }
 
   bool _checkLeaseAndLag(DateTime now) {

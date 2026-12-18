@@ -2,34 +2,70 @@ package linkagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
 
-// RDSSessionStartPolicy is returned by Core upon rdp_session_start.
+var (
+	errConsoleInvalidPolicy  = errors.New("console recording: invalid policy")
+	errConsoleSessionBusy    = errors.New("console recording: another recording is active")
+	errConsoleSessionChanged = errors.New("console recording: active user changed or unavailable")
+)
+
+// RDSSessionStartPolicy is returned by Core upon rdp_session_start or an explicit console recording request.
 type RDSSessionStartPolicy struct {
-	WTSSessionID  uint32  `json:"wts_session_id"`
-	SessionID     string  `json:"session_id"`
-	Record        bool    `json:"record"`
-	RecorderURL   string  `json:"recorder_url"`
-	IngestToken   string  `json:"ingest_token"`
-	FailurePolicy string  `json:"failure_policy"` // "resilient", "strict"
-	TargetFPS     float64 `json:"target_fps"`
-	Quality       int     `json:"quality"`
+	WTSSessionID  uint32    `json:"wts_session_id"`
+	Username      string    `json:"username"`
+	Domain        string    `json:"domain"`
+	LogonTime     time.Time `json:"logon_time,omitempty"`
+	CaptureKind   string    `json:"capture_kind,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+	RequesterName string    `json:"requester_name,omitempty"`
+	Epoch         int64     `json:"epoch"`
+	HighWatermark int64     `json:"high_watermark_seq"`
+	EffectiveMode string    `json:"effective_mode"`
+	SessionID     string    `json:"session_id"`
+	Record        bool      `json:"record"`
+	RecorderURL   string    `json:"recorder_url"`
+	IngestToken   string    `json:"ingest_token"`
+	FailurePolicy string    `json:"failure_policy"`
+	TargetFPS     float64   `json:"target_fps"`
+	Quality       int       `json:"quality"`
 }
 
 type activeRDSSession struct {
-	wtsSession    WTSSession
-	coreSessionID string
-	cancel        context.CancelFunc
-	recorder      *RecorderClient
-	pipeName      string
-	startedAt     time.Time
+	wtsSession      WTSSession
+	captureKind     string
+	expiresAt       time.Time
+	requesterName   string
+	analysisEnabled bool
+	coreSessionID   string
+	cancel          context.CancelFunc
+	captureDone     chan struct{}
+	finishOnce      sync.Once
+	stopMu          sync.Mutex
+	stopReason      string
+	recorder        *RecorderClient
+	pipeName        string
+	startedAt       time.Time
 }
 
-// RDSSupervisor coordinates multi-session RDP recording on Windows Terminal Servers.
+func (a *activeRDSSession) stop(reason string) {
+	a.stopMu.Lock()
+	if a.stopReason == "" {
+		a.stopReason = reason
+	}
+	a.stopMu.Unlock()
+	if a.cancel != nil {
+		a.cancel()
+	}
+}
+
+// RDSSupervisor records RDP sessions and explicitly authorized physical-console sessions.
 type RDSSupervisor struct {
 	spooler      *DiskSpooler
 	sendToCore   func(any) error
@@ -43,23 +79,14 @@ type RDSSupervisor struct {
 	spoolBaseDir string
 }
 
-// NewRDSSupervisor creates an RDS session supervisor.
 func NewRDSSupervisor(spoolBaseDir string, sendToCore func(any) error, logger *log.Logger) (*RDSSupervisor, error) {
 	spooler, err := NewDiskSpooler(spoolBaseDir, 5*1024*1024*1024)
 	if err != nil {
 		return nil, fmt.Errorf("rds supervisor: init spooler: %w", err)
 	}
-	return &RDSSupervisor{
-		spooler:      spooler,
-		sendToCore:   sendToCore,
-		logger:       logger,
-		sessions:     make(map[uint32]*activeRDSSession),
-		autoRecord:   true,
-		defaultFPS:   1.0,
-		defaultQual:  65,
-		failPolicy:   "resilient",
-		spoolBaseDir: spoolBaseDir,
-	}, nil
+	return &RDSSupervisor{spooler: spooler, sendToCore: sendToCore, logger: logger,
+		sessions: make(map[uint32]*activeRDSSession), autoRecord: true, defaultFPS: 1,
+		defaultQual: 65, failPolicy: "resilient", spoolBaseDir: spoolBaseDir}, nil
 }
 
 func (s *RDSSupervisor) logf(format string, args ...any) {
@@ -74,182 +101,246 @@ func (s *RDSSupervisor) finishRecording(ctx context.Context, sess *activeRDSSess
 	}
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	status := "completed"
+	if reason == "recording_declined" || reason == "capture_unavailable" || reason == "indicator_unavailable" || reason == "recording_revoked" {
+		status = "incomplete"
+	}
 	for {
-		err := sess.recorder.Complete(ctx, "completed", reason)
-		if err == nil {
+		if err := sess.recorder.Complete(ctx, status, reason); err == nil {
 			return true
 		}
 		select {
 		case <-ctx.Done():
-			s.logf("[RDS] recording completion unconfirmed: session=%s error=%v", sess.coreSessionID, err)
+			s.logf("[RECORDER] completion unconfirmed: session=%s", sess.coreSessionID)
 			return false
 		case <-ticker.C:
 		}
 	}
 }
 
-// HandleSessionLogon is invoked when a user logs on (WTS_SESSION_LOGON or WTS_REMOTE_CONNECT).
-func (s *RDSSupervisor) HandleSessionLogon(session WTSSession) {
-	if !session.IsRDP || !session.IsActive {
-		return
-	}
-	if session.Username == "" {
-		return
-	}
-
-	s.mu.Lock()
-	if _, exists := s.sessions[session.SessionID]; exists {
+// completeSession waits until the capture process and its flush loop have stopped.
+// The single finalizer prevents a late frame from being queued after Complete.
+func (s *RDSSupervisor) completeSession(id uint32, sess *activeRDSSession, reason string) {
+	sess.finishOnce.Do(func() {
+		sess.stop(reason)
+		if sess.captureDone != nil {
+			<-sess.captureDone
+		}
+		sess.stopMu.Lock()
+		reason = sess.stopReason
+		sess.stopMu.Unlock()
+		s.mu.Lock()
+		if s.sessions[id] == sess {
+			if sess.captureKind == "console" {
+				delete(s.sessions, id)
+			} else {
+				// Do not ask a declined RDP user again until a real logoff.
+				s.sessions[id] = &activeRDSSession{wtsSession: sess.wtsSession}
+			}
+		}
 		s.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		confirmed := s.finishRecording(ctx, sess, reason)
+		cancel()
+		if reason == "recording_declined" || reason == "capture_unavailable" || reason == "indicator_unavailable" || reason == "recording_revoked" {
+			confirmed = false
+		}
+		if s.sendToCore != nil {
+			event := "rdp_session_end"
+			if sess.captureKind == "console" {
+				event = "console_recording_end"
+			}
+			_ = s.sendToCore(map[string]any{"type": event, "wts_session_id": id,
+				"session_id": sess.coreSessionID, "reason": reason, "recording_confirmed": confirmed})
+		}
+	})
+}
+
+func (s *RDSSupervisor) HandleSessionLogon(session WTSSession) {
+	if !session.IsRDP || !session.IsActive || session.Username == "" {
 		return
 	}
-	s.mu.Unlock()
-
-	s.logf("[RDS] user logon detected: session=%d user=%s ip=%s",
-		session.SessionID, session.UserAccount(), session.ClientIP)
-
+	s.mu.RLock()
+	_, exists := s.sessions[session.SessionID]
+	s.mu.RUnlock()
+	if exists {
+		return
+	}
 	if s.sendToCore != nil {
-		_ = s.sendToCore(map[string]any{
-			"type":           "rdp_session_start",
-			"wts_session_id": session.SessionID,
-			"username":       session.Username,
-			"domain":         session.Domain,
-			"client_ip":      session.ClientIP,
-			"client_name":    session.ClientName,
-			"protocol_type":  session.ProtocolType,
-		})
+		_ = s.sendToCore(map[string]any{"type": "rdp_session_start", "wts_session_id": session.SessionID,
+			"username": session.Username, "domain": session.Domain, "client_ip": session.ClientIP,
+			"client_name": session.ClientName, "protocol_type": session.ProtocolType})
 	}
 }
 
-// SyncActiveSessions reconciles currently active WTS sessions with the supervisor state.
+func consoleSessionMatches(expected, actual WTSSession) bool {
+	return actual.SessionID == expected.SessionID && actual.SessionID != 0 && actual.IsConsole &&
+		!actual.IsRDP && actual.ProtocolType == WTSProtocolConsole && actual.IsActive &&
+		actual.State == WTSActive && !actual.IsLocked && actual.Username != "" &&
+		strings.EqualFold(actual.Username, expected.Username) && strings.EqualFold(actual.Domain, expected.Domain) &&
+		(expected.LogonTime.IsZero() || (!actual.LogonTime.IsZero() && actual.LogonTime.Equal(expected.LogonTime)))
+}
+
 func (s *RDSSupervisor) SyncActiveSessions(sessions []WTSSession) {
-	activeIDs := make(map[uint32]bool, len(sessions))
+	byID := make(map[uint32]WTSSession, len(sessions))
 	for _, sess := range sessions {
+		byID[sess.SessionID] = sess
 		if sess.IsRDP && sess.State == WTSActive && sess.Username != "" {
-			activeIDs[sess.SessionID] = true
 			s.HandleSessionLogon(sess)
 		}
 	}
-
-	s.mu.Lock()
-	var staleIDs []uint32
-	for id := range s.sessions {
-		if !activeIDs[id] {
-			staleIDs = append(staleIDs, id)
+	s.mu.RLock()
+	var stops []uint32
+	for id, active := range s.sessions {
+		actual, exists := byID[id]
+		live := exists && actual.IsRDP && actual.State == WTSActive && actual.Username != ""
+		if active.captureKind == "console" {
+			live = exists && consoleSessionMatches(active.wtsSession, actual) && time.Now().Before(active.expiresAt)
+		}
+		if !live {
+			stops = append(stops, id)
 		}
 	}
-	s.mu.Unlock()
-
-	for _, id := range staleIDs {
+	s.mu.RUnlock()
+	for _, id := range stops {
 		s.HandleSessionLogoff(id, "session_inactive")
 	}
 }
 
-// HandleSessionLogoff is invoked when a user disconnects or logs off (WTS_SESSION_LOGOFF or WTS_REMOTE_DISCONNECT).
 func (s *RDSSupervisor) HandleSessionLogoff(sessionID uint32, reason string) {
 	s.mu.Lock()
-	sess, exists := s.sessions[sessionID]
-	if !exists {
-		s.mu.Unlock()
-		return
-	}
+	sess := s.sessions[sessionID]
 	delete(s.sessions, sessionID)
 	s.mu.Unlock()
-
-	s.logf("[RDS] user logoff: session=%d core_id=%s reason=%s",
-		sessionID, sess.coreSessionID, reason)
-
-	if sess.cancel != nil {
-		sess.cancel()
-	}
-	recordingConfirmed := true
-	if sess.recorder != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		recordingConfirmed = s.finishRecording(ctx, sess, reason)
-		cancel()
-	}
-
-	if s.sendToCore != nil {
-		_ = s.sendToCore(map[string]any{
-			"type":                "rdp_session_end",
-			"wts_session_id":      sessionID,
-			"session_id":          sess.coreSessionID,
-			"reason":              reason,
-			"recording_confirmed": recordingConfirmed,
-		})
+	if sess != nil && sess.coreSessionID != "" {
+		s.completeSession(sessionID, sess, reason)
 	}
 }
 
-// ApplySessionPolicy starts recording for a confirmed RDP session.
+// StopConsoleRecording refuses to stop a newer recording that reused the WTS number.
+func (s *RDSSupervisor) StopConsoleRecording(id uint32, sessionID, reason string) bool {
+	s.mu.Lock()
+	sess := s.sessions[id]
+	if sess == nil || sess.captureKind != "console" || sess.coreSessionID != sessionID {
+		s.mu.Unlock()
+		return false
+	}
+	delete(s.sessions, id)
+	s.mu.Unlock()
+	s.completeSession(id, sess, reason)
+	return true
+}
+
+func (s *RDSSupervisor) StopConsoleRecordingBySession(sessionID, reason string) bool {
+	s.mu.RLock()
+	var target uint32
+	for id, session := range s.sessions {
+		if session.captureKind == "console" && session.coreSessionID == sessionID {
+			target = id
+			break
+		}
+	}
+	s.mu.RUnlock()
+	return target != 0 && s.StopConsoleRecording(target, sessionID, reason)
+}
+
 func (s *RDSSupervisor) ApplySessionPolicy(ctx context.Context, policy RDSSessionStartPolicy) error {
 	if !policy.Record || policy.IngestToken == "" || policy.RecorderURL == "" {
 		return nil
 	}
-
-	s.mu.Lock()
-	if _, exists := s.sessions[policy.WTSSessionID]; exists {
-		s.mu.Unlock()
+	expected := WTSSession{SessionID: policy.WTSSessionID, Username: policy.Username, Domain: policy.Domain, LogonTime: policy.LogonTime}
+	if policy.CaptureKind == "console" {
+		if !validUUID(policy.SessionID) || policy.WTSSessionID == 0 || strings.TrimSpace(policy.Username) == "" ||
+			policy.Epoch < 1 || policy.HighWatermark < 0 || policy.ExpiresAt.IsZero() ||
+			len(policy.Username) > 256 || len(policy.Domain) > 256 || len(policy.RequesterName) > 512 ||
+			strings.ContainsRune(policy.Username+policy.Domain+policy.RequesterName, 0) ||
+			!time.Now().Before(policy.ExpiresAt) || time.Until(policy.ExpiresAt) > time.Hour+time.Minute {
+			return errConsoleInvalidPolicy
+		}
+		all, err := EnumerateAllWTSSessions()
+		if err != nil {
+			return fmt.Errorf("console recording: enumerate sessions: %w", err)
+		}
+		var matched bool
+		for _, session := range all {
+			if consoleSessionMatches(expected, session) {
+				expected, matched = session, true
+				break
+			}
+		}
+		if !matched {
+			return errConsoleSessionChanged
+		}
+	} else if policy.CaptureKind != "" && policy.CaptureKind != "rdp" {
+		return errors.New("recording: unsupported capture kind")
+	}
+	s.mu.RLock()
+	previous := s.sessions[policy.WTSSessionID]
+	s.mu.RUnlock()
+	if previous != nil {
+		if policy.CaptureKind == "console" && previous.coreSessionID != policy.SessionID {
+			return errConsoleSessionBusy
+		}
 		return nil
 	}
-	s.mu.Unlock()
-
-	fps := policy.TargetFPS
-	if fps <= 0 {
+	fps, quality, failure := policy.TargetFPS, policy.Quality, policy.FailurePolicy
+	if fps <= 0 || fps > 5 {
 		fps = s.defaultFPS
 	}
-	qual := policy.Quality
-	if qual <= 0 {
-		qual = s.defaultQual
+	if quality <= 0 || quality > 100 {
+		quality = s.defaultQual
 	}
-	failPol := policy.FailurePolicy
-	if failPol == "" {
-		failPol = s.failPolicy
+	if failure == "" {
+		failure = s.failPolicy
 	}
-
-	recClient, err := NewRecorderClient(RecorderClientConfig{
-		SessionID:     policy.SessionID,
-		IngestURL:     policy.RecorderURL,
-		IngestToken:   policy.IngestToken,
-		FailurePolicy: failPol,
-		Spooler:       s.spooler,
-	})
+	recorder, err := NewRecorderClient(RecorderClientConfig{SessionID: policy.SessionID,
+		Epoch: policy.Epoch, HighWatermark: policy.HighWatermark, IngestURL: policy.RecorderURL,
+		IngestToken: policy.IngestToken, FailurePolicy: failure, Spooler: s.spooler})
 	if err != nil {
 		return fmt.Errorf("rds supervisor: init recorder client: %w", err)
 	}
-
-	sessCtx, cancel := context.WithCancel(ctx)
-	active := &activeRDSSession{
-		coreSessionID: policy.SessionID,
-		cancel:        cancel,
-		recorder:      recClient,
-		startedAt:     time.Now().UTC(),
+	var captureCtx context.Context
+	var cancel context.CancelFunc
+	if policy.CaptureKind == "console" {
+		captureCtx, cancel = context.WithDeadline(ctx, policy.ExpiresAt)
+	} else {
+		captureCtx, cancel = context.WithCancel(ctx)
 	}
-
+	active := &activeRDSSession{wtsSession: expected, captureKind: policy.CaptureKind, expiresAt: policy.ExpiresAt,
+		requesterName: policy.RequesterName, analysisEnabled: policy.EffectiveMode == "record+AI",
+		coreSessionID: policy.SessionID, cancel: cancel, captureDone: make(chan struct{}), recorder: recorder, startedAt: time.Now().UTC()}
 	s.mu.Lock()
+	if s.sessions[policy.WTSSessionID] != nil {
+		s.mu.Unlock()
+		cancel()
+		return errConsoleSessionBusy
+	}
 	s.sessions[policy.WTSSessionID] = active
 	s.mu.Unlock()
-
-	go s.runSessionRecording(sessCtx, policy.WTSSessionID, active, fps, qual)
+	go func() {
+		reason := s.runSessionRecording(captureCtx, policy.WTSSessionID, active, fps, quality)
+		if errors.Is(captureCtx.Err(), context.DeadlineExceeded) {
+			reason = "duration_elapsed"
+		} else if errors.Is(captureCtx.Err(), context.Canceled) {
+			reason = "service_shutdown"
+		}
+		close(active.captureDone)
+		s.completeSession(policy.WTSSessionID, active, reason)
+	}()
 	return nil
 }
 
-// StopAll stops all active recording sessions.
 func (s *RDSSupervisor) StopAll(reason string) {
 	s.mu.Lock()
-	activeList := make([]*activeRDSSession, 0, len(s.sessions))
-	for _, a := range s.sessions {
-		activeList = append(activeList, a)
-	}
+	active := s.sessions
 	s.sessions = make(map[uint32]*activeRDSSession)
 	s.mu.Unlock()
-
-	for _, a := range activeList {
-		if a.cancel != nil {
-			a.cancel()
-		}
-		if a.recorder != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			s.finishRecording(ctx, a, reason)
-			cancel()
+	for _, session := range active {
+		session.stop(reason)
+	}
+	for id, session := range active {
+		if session.coreSessionID != "" {
+			s.completeSession(id, session, reason)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package linkagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,51 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+func TestRecorderRevocationStopsCaptureAndDoesNotSpoolNewData(t *testing.T) {
+	for _, code := range []int{401, 403, 410} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) }))
+			defer server.Close()
+			spool, err := NewDiskSpooler(t.TempDir(), 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := NewRecorderClient(RecorderClientConfig{SessionID: "declined", IngestURL: server.URL + "/batch", Epoch: 3, HighWatermark: 71, Spooler: spool})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.EnqueueFrame(RecordedFrame{FrameKind: "keyframe", PayloadBase64: "AA=="})
+			if c.pendingFrames[0].Seq != 72 {
+				t.Fatal("ignored durable cursor")
+			}
+			if err := c.Flush(t.Context()); !errors.Is(err, errRecorderRevoked) {
+				t.Fatalf("revocation not reported: %v", err)
+			}
+			if c.EnqueueFrame(RecordedFrame{FrameKind: "periodic"}) {
+				t.Fatal("accepted a frame after revocation")
+			}
+			if files, err := spool.ReadPendingBatches("declined"); err != nil || len(files) > 0 {
+				t.Fatalf("unexpected disk write %v", err)
+			}
+		})
+	}
+}
+
+func TestRecorderCompletionNeedsMatchingReceipt(t *testing.T) {
+	for _, body := range []string{"", `{"ok":false}`, `{"ok":true,"session_id":"other"}`, `{"ok":true,"epoch":2}`, `{"ok":true} trailing`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = fmt.Fprint(w, body) }))
+		c, err := NewRecorderClient(RecorderClientConfig{SessionID: "expected", IngestURL: srv.URL + "/batch"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.Complete(t.Context(), "completed", "normal")
+		srv.Close()
+		if err == nil {
+			t.Fatalf("accepted %q", body)
+		}
+	}
+}
 
 func TestRecorderClient_DirectFlush(t *testing.T) {
 	var batchesReceived atomic.Int64
@@ -31,7 +77,7 @@ func TestRecorderClient_DirectFlush(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/complete" {
-			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, `{"ok":true}`)
 			return
 		}
 		http.NotFound(w, r)
@@ -72,7 +118,11 @@ func TestRecorderClient_DirectFlush(t *testing.T) {
 }
 
 func TestRecorderClient_SpoolFallbackAndDrain(t *testing.T) {
-	tempDir := filepath.Join(t.TempDir(), "Ligament", "spool")
+	tempDir, err := os.MkdirTemp("", "rec_spool_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
 
 	spooler, err := NewDiskSpooler(tempDir, 10*1024*1024)
 	if err != nil {
@@ -99,7 +149,7 @@ func TestRecorderClient_SpoolFallbackAndDrain(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/complete" {
-			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, `{"ok":true}`)
 			return
 		}
 	}))
@@ -168,7 +218,7 @@ func TestRecorderClientKeepsUnconfirmedBatchOnDisk(t *testing.T) {
 		{"malformed", `invalid response`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "Ligament", "spool")
+			dir := t.TempDir()
 			spooler, err := NewDiskSpooler(dir, 1024*1024)
 			if err != nil {
 				t.Fatal(err)
@@ -244,6 +294,7 @@ func TestRecorderClientCompletesAfterEverySequenceIsPersisted(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/complete" {
 			completions.Add(1)
+			_, _ = fmt.Fprint(w, `{"ok":true}`)
 			return
 		}
 		if !available.Load() {
@@ -349,6 +400,7 @@ func TestRDSSupervisorRetriesBeforeReportingCompletedLogoff(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/complete" {
 			completed.Store(true)
+			_, _ = fmt.Fprint(w, `{"ok":true}`)
 			return
 		}
 		if batches.Add(1) == 1 {
@@ -359,7 +411,7 @@ func TestRDSSupervisorRetriesBeforeReportingCompletedLogoff(t *testing.T) {
 	}))
 	defer server.Close()
 	var ended bool
-	supervisor, err := NewRDSSupervisor(filepath.Join(t.TempDir(), "Ligament", "spool"), func(event any) error {
+	supervisor, err := NewRDSSupervisor(t.TempDir(), func(event any) error {
 		ended = true
 		if data, ok := event.(map[string]any); !ok ||
 			data["type"] != "rdp_session_end" || data["recording_confirmed"] != true || !completed.Load() {

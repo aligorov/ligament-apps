@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ligament_authenticator/models/call_recording.dart';
 import 'package:ligament_authenticator/services/call_audio_route_service.dart';
 import 'package:ligament_authenticator/services/call_session_manager.dart';
 import 'package:ligament_authenticator/services/chat_service.dart';
@@ -308,9 +310,10 @@ void main() {
       expect(manager.recorderSessionId, isNull);
 
       // 1. handleRecordingState updates isRecorded and recorderSessionId
-      manager.handleRecordingState(isRecorded: true, recorderSessionId: 'sess-rec-123');
+      manager.handleRecordingState(CallRecordingState(manager.currentCallId, true, 'sess-rec-123'));
       expect(manager.isRecorded, isTrue);
       expect(manager.recorderSessionId, 'sess-rec-123');
+      expect(manager.recordingAudio, RecordingAudio.connecting);
 
       // 2. toggleRecording calls onToggleRecording callback and updates state from response
       String? toggledCallId;
@@ -318,22 +321,68 @@ void main() {
       manager.onToggleRecording = (callId, {required record, bool isVideo = false}) async {
         toggledCallId = callId;
         toggledRecord = record;
-        return {
-          'is_recorded': record,
-          'recorder_session_id': 'sess-rec-456',
-        };
+        return CallRecordingState(callId, record);
       };
 
       await manager.toggleRecording();
       expect(toggledCallId, manager.currentCallId);
       expect(toggledRecord, isFalse); // already true, so next is false
       expect(manager.isRecorded, isFalse);
-      expect(manager.recorderSessionId, 'sess-rec-456');
+      expect(manager.recorderSessionId, isNull);
+      expect(manager.recordingAudio, RecordingAudio.off);
 
       // 3. endCall resets recording state
       manager.endCall();
       expect(manager.isRecorded, isFalse);
       expect(manager.recorderSessionId, isNull);
+    });
+
+    test('recording signals apply only to the matching call and interval', () async {
+      final manager = CallSessionManager();
+      manager.startCall(chatId: 'rec', targetUserId: 'bob', chatTitle: 'Call', isVideo: false);
+      final id = manager.currentCallId;
+      void event(String call, bool start, String? interval) {
+        ChatService.instance.onWebSocketEvent({
+          'type': 'call.recording',
+          'payload': {
+            'call_id': call, 'is_recorded': start,
+            if (interval != null) 'recorder_session_id': interval,
+          },
+        });
+      }
+      event('stale', true, 'old');
+      event(id, true, null);
+      expect(manager.isRecorded, isFalse);
+      event(id, true, 'first');
+      final pending = Completer<CallRecordingState>();
+      var commands = 0;
+      manager.onToggleRecording = (call, {required record, bool isVideo = false}) {
+        commands++;
+        return pending.future;
+      };
+      final stop = manager.toggleRecording();
+      await manager.toggleRecording();
+      expect(commands, 1);
+      expect(manager.recordingPending, isTrue);
+      event(id, false, 'first');
+      event(id, true, 'second');
+      event(id, false, 'first');
+      pending.complete(CallRecordingState(id, false));
+      await stop;
+      expect(manager.recorderSessionId, 'second');
+      expect(manager.recordingPending, isFalse);
+      manager.onToggleRecording = (call, {required record, bool isVideo = false}) async {
+        throw StateError('no network');
+      };
+      await manager.toggleRecording();
+      expect(manager.recordingFailed, isTrue);
+      expect(manager.recorderSessionId, 'second');
+      manager.handleCancel();
+      event(id, true, 'late');
+      expect(manager.recordingFailed, isFalse);
+      expect(manager.isRecorded, isFalse);
+      expect(manager.recordingAudio, RecordingAudio.off);
+      manager.onToggleRecording = null;
     });
 
     test('audio route syncs speaker state from native CallKit and applies correctly', () {

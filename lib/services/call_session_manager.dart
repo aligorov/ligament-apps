@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import '../models/call_recording.dart';
 import 'alert_service.dart';
 import 'call_audio_route_service.dart';
 import 'call_kit_service.dart';
@@ -27,6 +28,8 @@ enum CallDisplayMode {
   fullscreen,
   pip,
 }
+
+enum RecordingAudio { off, connecting, sending, retrying, unavailable }
 
 /// Глобальный менеджер сессии вызова (Audio/Video WebRTC).
 /// Обеспечивает непрерывность звонка при смене экранов и переход в PiP.
@@ -398,18 +401,27 @@ class CallSessionManager extends ChangeNotifier {
   bool get isSpeakerphoneOn => _audioRoute.isSpeaker;
   bool get isMobileRoutingSupported => _audioRoute.isMobileRoutingSupported;
 
-  bool _isRecorded = false;
   String? _recorderSessionId;
   RTCPeerConnection? _recorderPeerConnection;
+  int _recordingRevision = 0;
+  int _peerRevision = 0;
+  int _recordingRetries = 0;
+  Timer? _recordingTimer;
+  bool _recordingPending = false;
+  bool _recordingFailed = false;
+  RecordingAudio _recordingAudio = RecordingAudio.off;
 
-  bool get isRecorded => _isRecorded;
+  bool get isRecorded => _recorderSessionId != null;
   String? get recorderSessionId => _recorderSessionId;
+  bool get recordingPending => _recordingPending;
+  bool get recordingFailed => _recordingFailed;
+  RecordingAudio get recordingAudio => _recordingAudio;
 
-  /// Callback для переключения записи звонка на сервере Ligament Chat
-  Future<Map<String, dynamic>> Function(String callId, {required bool record, bool isVideo})? onToggleRecording;
-
-  /// Callback для отправки WebRTC SDP Offer в Recorder (Pion WebRTC Ingest Bot)
-  Future<Map<String, dynamic>> Function(String callId, {required String sdp, String? participantId})? onSendRecordOffer;
+  Future<CallRecordingState> Function(String callId)? onReadRecording;
+  Future<CallRecordingState> Function(String callId,
+      {required bool record, bool isVideo})? onToggleRecording;
+  Future<String> Function(String intervalId, {required String sdp})?
+      onSendRecordOffer;
 
   Future<void> toggleSpeakerphone() async {
     await _audioRoute.toggleSpeaker(isVideo: _isVideo);
@@ -487,6 +499,10 @@ class CallSessionManager extends ChangeNotifier {
             try { await old.stop(); } catch (_) {}
           }
           await _localStream!.addTrack(track);
+          if (isRecorded) {
+            _disconnectRecorder();
+            unawaited(_startRecordingPeer());
+          }
         } else {
           _disposeStreamSafe(audioStream);
         }
@@ -785,9 +801,7 @@ class CallSessionManager extends ChangeNotifier {
             unawaited(CallKitService.instance.reportConnected(uuid: _currentCallId));
           }
           _startDurationTimer();
-          if (_isRecorded) {
-            unawaited(_startRecordingPeer());
-          }
+          unawaited(syncRecording());
           notifyListeners();
         } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
           endCall(notifyPeer: true);
@@ -1005,6 +1019,7 @@ class CallSessionManager extends ChangeNotifier {
         unawaited(CallKitService.instance.endCall(uuid: _currentCallId));
         _callKitReported = false;
       }
+      _resetRecording();
       _currentCallId = '';
       _signalingCallId = '';
       _pendingAcceptOnOffer = true;
@@ -1240,9 +1255,7 @@ class CallSessionManager extends ChangeNotifier {
             unawaited(CallKitService.instance.reportConnected(uuid: _currentCallId));
           }
           _startDurationTimer();
-          if (_isRecorded) {
-            unawaited(_startRecordingPeer());
-          }
+          unawaited(syncRecording());
           unawaited(_sound.stopRingtone());
           unawaited(CallKitService.instance.activateAudio(hasVideo: _isVideo));
           unawaited(_audioRoute.configureSession(isVideo: _isVideo));
@@ -1372,6 +1385,7 @@ class CallSessionManager extends ChangeNotifier {
   /// Отмена входящего вызова (отменено звонящим, таймаут, либо отвечено на другом устройстве)
   void handleCancel({String reason = ''}) {
     _cancelUnsentOffer = null;
+    _resetRecording();
     if (_currentCallId.isNotEmpty) {
       unawaited(CallKitService.instance.endCall(uuid: _currentCallId));
       _currentCallId = '';
@@ -1635,127 +1649,224 @@ class CallSessionManager extends ChangeNotifier {
     }
   }
 
-  /// Переключение записи активного разговора
   Future<void> toggleRecording() async {
-    if (_currentCallId.isEmpty || onToggleRecording == null) return;
+    final call = _currentCallId;
+    final toggle = onToggleRecording;
+    if (call.isEmpty || toggle == null || _recordingPending) return;
+    if (_status != CallStatus.connected && !isRecorded) return;
+    final revision = ++_recordingRevision;
+    final start = !isRecorded;
+    _recordingPending = true;
+    _recordingFailed = false;
+    notifyListeners();
     try {
-      final res = await onToggleRecording!(_currentCallId, record: !_isRecorded, isVideo: _isVideo);
-      if (res.isNotEmpty) {
-        handleRecordingState(
-          isRecorded: res['is_recorded'] == true,
-          recorderSessionId: res['recorder_session_id']?.toString(),
-        );
+      final result = await toggle(call, record: start, isVideo: false);
+      if (call != _currentCallId || revision != _recordingRevision) return;
+      if (result.callId != call || result.enabled != start) {
+        throw const FormatException('Unexpected recording state');
       }
+      handleRecordingState(result);
     } catch (e) {
+      if (call != _currentCallId || revision != _recordingRevision) return;
+      _recordingFailed = true;
       DebugLogService.instance.record('call.recording.toggle_failed', error: e);
+    } finally {
+      if (call == _currentCallId) {
+        _recordingPending = false;
+        notifyListeners();
+        if (_recordingFailed) unawaited(syncRecording());
+      }
     }
   }
 
-  /// Обработка события call.recording от сервера
-  void handleRecordingState({required bool isRecorded, String? recorderSessionId}) {
-    _isRecorded = isRecorded;
-    if (recorderSessionId != null && recorderSessionId.isNotEmpty) {
-      _recorderSessionId = recorderSessionId;
-    } else {
-      _recorderSessionId ??= _currentCallId;
+  // The websocket may have missed a stop while the call itself stayed live.
+  Future<void> syncRecording() async {
+    final call = _currentCallId;
+    final read = onReadRecording;
+    final revision = _recordingRevision;
+    if (_status != CallStatus.connected || call.isEmpty || _recordingPending) return;
+    if (read == null) {
+      if (isRecorded) await _startRecordingPeer();
+      return;
+    }
+    try {
+      final state = await read(call);
+      if (call != _currentCallId || revision != _recordingRevision) return;
+      handleRecordingState(state, reconciled: true);
+    } catch (e) {
+      if (call != _currentCallId || revision != _recordingRevision) return;
+      DebugLogService.instance.record('call.recording.sync_failed', error: e);
+      if (isRecorded && _recorderPeerConnection == null) _retryRecording();
+    }
+  }
+
+  void handleRecordingState(CallRecordingState state, {bool reconciled = false}) {
+    if (_currentCallId.isEmpty || state.callId != _currentCallId ||
+        _status == CallStatus.ended || _status == CallStatus.idle) {
+      return;
+    }
+    final interval = state.intervalId;
+    if (state.enabled && (interval == null || interval.isEmpty)) return;
+    if (!state.enabled && interval != null && isRecorded && interval != _recorderSessionId) {
+      return;
+    }
+    _recordingRevision++;
+    final next = state.enabled ? interval : null;
+    if (!reconciled || next != _recorderSessionId) _recordingFailed = false;
+    if (next != _recorderSessionId) {
+      _disconnectRecorder();
+      _recordingRetries = 0;
+      _recorderSessionId = next;
+      _recordingAudio = isRecorded ? RecordingAudio.connecting : RecordingAudio.off;
+    }
+    if (isRecorded && _status == CallStatus.connected) {
+      unawaited(_startRecordingPeer());
     }
     notifyListeners();
+  }
 
-    if (_isRecorded && _status == CallStatus.connected) {
-      unawaited(_startRecordingPeer());
-    } else if (!_isRecorded) {
-      unawaited(_stopRecordingPeer());
+  void _retryRecording() {
+    _disconnectRecorder();
+    if (!isRecorded || _status != CallStatus.connected) return;
+    if (_recordingRetries >= 3) {
+      _recordingAudio = RecordingAudio.unavailable;
+    } else {
+      _recordingAudio = RecordingAudio.retrying;
+      final delay = Duration(milliseconds: 1500 << _recordingRetries++);
+      _recordingTimer = Timer(delay, () {
+        _recordingTimer = null;
+        unawaited(syncRecording());
+      });
     }
+    notifyListeners();
   }
 
   Future<void> _startRecordingPeer() async {
-    if (_recorderPeerConnection != null || _localStream == null || onSendRecordOffer == null) {
+    final id = _recorderSessionId;
+    final send = onSendRecordOffer;
+    final stream = _localStream;
+    if (id == null || _status != CallStatus.connected ||
+        _recorderPeerConnection != null || _recordingTimer != null) {
       return;
     }
-    final sessId = _recorderSessionId ?? _currentCallId;
-    if (sessId.isEmpty) return;
+    if (stream == null || send == null || stream.getAudioTracks().isEmpty) {
+      _retryRecording();
+      return;
+    }
 
-    final audioTracks = _localStream!.getAudioTracks();
-    if (audioTracks.isEmpty) return;
-
+    final revision = ++_peerRevision;
+    bool active() => revision == _peerRevision && id == _recorderSessionId;
+    _recordingAudio = RecordingAudio.connecting;
+    _recordingTimer = Timer(const Duration(seconds: 18), _retryRecording);
+    notifyListeners();
     try {
-      var effectiveServers = _buildEffectiveIceServers(const []);
-      if (effectiveServers.length == defaultStunServers.length &&
-          _configuredIceServers.isEmpty &&
-          onFetchIceServers != null) {
+      var servers = _buildEffectiveIceServers(const []);
+      if (_configuredIceServers.isEmpty && onFetchIceServers != null) {
         try {
           final fetched = await onFetchIceServers!();
+          if (!active()) return;
           if (fetched.isNotEmpty) {
-            _configuredIceServers = List<Map<String, dynamic>>.from(fetched);
-            effectiveServers = _buildEffectiveIceServers(fetched);
+            servers = _buildEffectiveIceServers(fetched);
           }
         } catch (e) {
           DebugLogService.instance.record('call.recording.fetch_ice_failed', error: e);
         }
       }
+      if (!active()) return;
       final pc = await createPeerConnection({
-        'iceServers': effectiveServers,
+        'iceServers': servers,
         'bundlePolicy': 'max-bundle',
       });
-      _recorderPeerConnection = pc;
-
-      for (final track in audioTracks) {
-        await pc.addTrack(track, _localStream!);
+      if (!active()) {
+        await _closeRecorder(pc);
+        return;
       }
-
-      final offer = await pc.createOffer();
-      final optimizedSdp = optimizeOpusSdp(offer.sdp ?? '');
-      final optimizedOffer = RTCSessionDescription(optimizedSdp, offer.type);
-      await pc.setLocalDescription(optimizedOffer);
-
-      final completer = Completer<void>();
-      Timer? timeoutTimer;
-      pc.onIceGatheringState = (state) {
-        if (state == RTCIceGatheringState.RTCIceGatheringStateComplete) {
-          timeoutTimer?.cancel();
-          if (!completer.isCompleted) completer.complete();
+      _recorderPeerConnection = pc;
+      pc.onConnectionState = (state) {
+        if (!active()) return;
+        if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+          _recordingTimer?.cancel();
+          _recordingTimer = null;
+          _recordingRetries = 0;
+          _recordingAudio = RecordingAudio.sending;
+          notifyListeners();
+        } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+          _recordingTimer?.cancel();
+          _recordingAudio = RecordingAudio.retrying;
+          _recordingTimer = Timer(const Duration(seconds: 5), _retryRecording);
+          notifyListeners();
+        } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+            state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
+          _retryRecording();
         }
       };
-      timeoutTimer = Timer(const Duration(milliseconds: 1500), () {
-        if (!completer.isCompleted) completer.complete();
-      });
-      await completer.future;
 
-      final localDesc = await pc.getLocalDescription();
-      final sdpToSend = localDesc?.sdp ?? optimizedSdp;
-
-      final resp = await onSendRecordOffer!(
-        sessId,
-        sdp: sdpToSend,
-        participantId: ChatService.instance.currentUserId,
-      );
-      final answerSdp = resp['sdp'] as String?;
-      if (answerSdp != null && answerSdp.isNotEmpty && _recorderPeerConnection == pc) {
-        await pc.setRemoteDescription(RTCSessionDescription(answerSdp, 'answer'));
-        DebugLogService.instance.record('call.recording.peer_connected', fields: {'session_id': sessId});
+      for (final track in stream.getAudioTracks()) {
+        await pc.addTrack(track, stream);
+        if (!active()) return;
       }
+      final offer = await pc.createOffer();
+      if (!active()) return;
+      final gathered = Completer<void>();
+      pc.onIceGatheringState = (state) {
+        if (state == RTCIceGatheringState.RTCIceGatheringStateComplete &&
+            !gathered.isCompleted) {
+          gathered.complete();
+        }
+      };
+      final sdp = optimizeOpusSdp(offer.sdp ?? '');
+      await pc.setLocalDescription(RTCSessionDescription(sdp, offer.type));
+      if (!active()) return;
+      if (pc.iceGatheringState != RTCIceGatheringState.RTCIceGatheringStateComplete) {
+        await gathered.future.timeout(const Duration(seconds: 2), onTimeout: () {});
+      }
+      if (!active()) return;
+      final local = await pc.getLocalDescription();
+      if (!active()) return;
+      final answer = await send(id, sdp: local?.sdp ?? sdp);
+      if (!active()) return;
+      await pc.setRemoteDescription(RTCSessionDescription(answer, 'answer'));
     } catch (e) {
+      if (!active()) return;
       DebugLogService.instance.record('call.recording.start_failed', error: e);
-      await _stopRecordingPeer();
+      _retryRecording();
     }
   }
 
-  Future<void> _stopRecordingPeer() async {
+  void _disconnectRecorder() {
+    _peerRevision++;
+    _recordingTimer?.cancel();
+    _recordingTimer = null;
     final pc = _recorderPeerConnection;
     _recorderPeerConnection = null;
-    if (pc != null) {
-      try {
-        await pc.close();
-      } catch (_) {}
-    }
+    if (pc != null) unawaited(_closeRecorder(pc));
+  }
+
+  Future<void> _closeRecorder(RTCPeerConnection pc) async {
+    pc.onConnectionState = null;
+    pc.onIceGatheringState = null;
+    try {
+      await pc.close();
+    } catch (_) {}
+    try {
+      await pc.dispose();
+    } catch (_) {}
+  }
+
+  void _resetRecording() {
+    _recordingRevision++;
+    _disconnectRecorder();
+    _recorderSessionId = null;
+    _recordingRetries = 0;
+    _recordingPending = false;
+    _recordingFailed = false;
+    _recordingAudio = RecordingAudio.off;
   }
 
   void endCall({bool notifyPeer = true}) {
     final offerWasPending = _cancelUnsentOffer != null;
     _cancelUnsentOffer = null;
-    unawaited(_stopRecordingPeer());
-    _isRecorded = false;
-    _recorderSessionId = null;
+    _resetRecording();
     if (_currentCallId.isNotEmpty) {
       unawaited(CallKitService.instance.endCall(uuid: _currentCallId));
       _currentCallId = '';

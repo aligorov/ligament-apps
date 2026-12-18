@@ -2914,6 +2914,8 @@ class AuthState extends ChangeNotifier {
     try {
       final sosRequestId = _sosRequestId;
       final sessId = support.activeSessionId;
+      // Stop capture and flush the authorized host before Core closes the session.
+      await support.stopScreenSharing();
       if (sosRequestId != null && api != null) {
         // Отмена заявки завершает её сессию и закрывает окно агента на ПК.
         _sosRequestId = null;
@@ -2938,7 +2940,6 @@ class AuthState extends ChangeNotifier {
           debugPrint('auth_state: ошибка завершения сессии поддержки: $e');
         }
       }
-      await support.stopScreenSharing();
       activeSupportPrompt = null;
       notifyListeners();
     } finally {

@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import '../app_version.dart';
+import '../models/call_recording.dart';
 import '../models/link_enrollment_credential.dart';
 import '../services/debug_log_service.dart';
 
@@ -1051,10 +1052,30 @@ class ApiClient {
     throw ApiException(res.statusCode, 'presence_update_failed');
   }
 
-  /// Ligament Chat: переключение записи звонка
-  Future<Map<String, dynamic>> toggleCallRecording(String callId, {required bool record, bool isVideo = false}) async {
+  Future<CallRecordingState> readCallRecording(String callId) async {
+    final res = await _get(
+      _cleanUrl('/apps/chat/api/v1/calls/${Uri.encodeComponent(callId)}/record'),
+      headers: _headers(),
+    );
+    if ([401, 403, 404].contains(res.statusCode)) {
+      return CallRecordingState(callId, false);
+    }
+    if (res.statusCode != 200) {
+      throw ApiException(res.statusCode, 'read_call_recording_failed');
+    }
+    return CallRecordingState.fromJson(
+      jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>,
+      requestedCall: callId,
+    );
+  }
+
+  Future<CallRecordingState> toggleCallRecording(
+    String callId, {
+    required bool record,
+    bool isVideo = false,
+  }) async {
     final res = await _post(
-      _cleanUrl('/apps/chat/api/v1/calls/$callId/record'),
+      _cleanUrl('/apps/chat/api/v1/calls/${Uri.encodeComponent(callId)}/record'),
       headers: _headers(),
       body: jsonEncode({
         'record': record,
@@ -1062,23 +1083,25 @@ class ApiClient {
       }),
     );
     if (res.statusCode == 200) {
-      return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      return CallRecordingState.fromJson(
+        jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>,
+        requestedCall: callId,
+      );
     }
     throw ApiException(res.statusCode, 'toggle_call_recording_failed');
   }
 
   /// Ligament Chat: отправка WebRTC SDP Offer для записи аудио звонка в Recorder
-  Future<Map<String, dynamic>> sendCallRecordOffer(String callId, {required String sdp, String? participantId}) async {
+  Future<String> sendCallRecordOffer(String intervalId, {required String sdp}) async {
     final res = await _post(
-      _cleanUrl('/apps/chat/api/v1/calls/$callId/record/offer'),
+      _cleanUrl('/apps/chat/api/v1/calls/${Uri.encodeComponent(intervalId)}/record/offer'),
       headers: _headers(),
-      body: jsonEncode({
-        'sdp': sdp,
-        'participant_id': participantId ?? '',
-      }),
+      body: jsonEncode({'sdp': sdp}),
     );
     if (res.statusCode == 200) {
-      return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      final answer = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      final sdp = answer['sdp'];
+      if (sdp is String && sdp.trim().isNotEmpty) return sdp;
     }
     throw ApiException(res.statusCode, 'send_call_record_offer_failed');
   }
@@ -1244,6 +1267,53 @@ class ApiClient {
     }
     throw ApiException(
         res.statusCode, data['error']?.toString() ?? 'support_request_failed');
+  }
+
+  /// The server chooses the policy. Only the current Core origin receives the
+  /// device credential, even if the response includes an ingest URL.
+  Future<Map<String, dynamic>> startSupportRecording(String sessionId) async {
+    final path = '/api/v1/link/sessions/${Uri.encodeComponent(sessionId)}/recorder';
+    final origin = baseUrl;
+    final credential = token;
+    if (credential == null || credential.isEmpty) {
+      throw ApiException(401, 'recorder_device_required');
+    }
+    final res = await _post(_cleanUrl('$path/start'), body: '{}');
+    if (baseUrl != origin || token != credential) {
+      throw const FormatException('Recorder device changed');
+    }
+    if (res.statusCode == 404) {
+      return const {'enabled': false, 'unavailable': true};
+    }
+    if (res.statusCode != 200) {
+      throw ApiException(res.statusCode, 'recorder_start_failed');
+    }
+    final data = jsonDecode(utf8.decode(res.bodyBytes));
+    if (data is! Map<String, dynamic> || data['session_id'] != sessionId || data['enabled'] is! bool) {
+      throw const FormatException('Recorder session not confirmed');
+    }
+    if (data['enabled'] != true) {
+      return {
+        'enabled': false,
+        'unavailable': data['unavailable'] == true,
+        'retryable': data['unavailable'] == true && data['retryable'] == true,
+      };
+    }
+    final epoch = data['epoch'];
+    final watermark = data['high_watermark_seq'] ?? 0;
+    if (epoch is! int || epoch < 1 ||
+        watermark is! int || watermark < 0 ||
+        data['mandatory'] is! bool ||
+        !const ['', 'strict', 'resilient'].contains(data['failure_policy']) ||
+        !const ['record_only', 'record+AI'].contains(data['effective_mode']) ||
+        data['unavailable'] == true) {
+      throw const FormatException('Recorder policy not confirmed');
+    }
+    return {
+      ...data,
+      'ingest_url': _cleanUrl('$path/batch'),
+      'ingest_token': credential,
+    };
   }
 
   /// Получение текущей активной сессии поддержки

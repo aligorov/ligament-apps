@@ -255,6 +255,12 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 	case "session_close", "session_revoke", "session_terminate":
 		if validUUID(envelope.SessionID) {
 			b.stop(envelope.SessionID)
+			b.mu.Lock()
+			supervisor := b.rdsSupervisor
+			b.mu.Unlock()
+			if supervisor != nil {
+				go supervisor.StopConsoleRecordingBySession(envelope.SessionID, "recording_revoked")
+			}
 		}
 		return nil
 	case "update_stage":
@@ -297,6 +303,64 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 		go func() {
 			_ = b.updater.ApplyUpdate(context.Background(), srvURL, cmd.DownloadURL, cmd.Version, cmd.DeadlineSec, send, cmd.SHA256)
 		}()
+		return nil
+	case "console_recording_start":
+		var policy RDSSessionStartPolicy
+		err := json.Unmarshal(envelope.Payload, &policy)
+		if err != nil || policy.SessionID == "" {
+			err = json.Unmarshal(message, &policy)
+		}
+		b.mu.Lock()
+		supervisor, base := b.rdsSupervisor, strings.TrimRight(b.serverURL, "/")
+		b.mu.Unlock()
+		endRejected := func(reason string) {
+			_ = b.SendFrame(map[string]any{"type": "console_recording_end", "session_id": policy.SessionID,
+				"wts_session_id": policy.WTSSessionID, "reason": reason, "recording_confirmed": false})
+		}
+		expectedPath := "/api/v1/link/sessions/" + policy.SessionID + "/recorder/batch"
+		if err != nil || !validUUID(policy.SessionID) || policy.CaptureKind != "console" ||
+			!policy.Record || policy.IngestToken == "" || policy.RecorderURL != expectedPath || base == "" {
+			endRejected("invalid_policy")
+			return nil
+		}
+		if supervisor == nil {
+			endRejected("capture_unavailable")
+			return nil
+		}
+		policy.RecorderURL = base + expectedPath
+		go func() {
+			if err := supervisor.ApplySessionPolicy(ctx, policy); err != nil {
+				reason := "capture_unavailable"
+				if errors.Is(err, errConsoleSessionBusy) {
+					reason = "session_busy"
+				}
+				if errors.Is(err, errConsoleInvalidPolicy) {
+					reason = "invalid_policy"
+				}
+				if errors.Is(err, errConsoleSessionChanged) {
+					reason = "session_changed"
+				}
+				endRejected(reason)
+			}
+		}()
+		return nil
+	case "console_recording_stop":
+		var command struct {
+			SessionID    string `json:"session_id"`
+			WTSSessionID uint32 `json:"wts_session_id"`
+		}
+		if json.Unmarshal(envelope.Payload, &command) != nil || command.SessionID == "" {
+			_ = json.Unmarshal(message, &command)
+		}
+		if !validUUID(command.SessionID) || command.WTSSessionID == 0 {
+			return errors.New("console recording: invalid stop request")
+		}
+		b.mu.Lock()
+		supervisor := b.rdsSupervisor
+		b.mu.Unlock()
+		if supervisor != nil {
+			go supervisor.StopConsoleRecording(command.WTSSessionID, command.SessionID, "admin_stopped")
+		}
 		return nil
 	case "rdp_session_start_ack":
 		b.mu.Lock()
@@ -478,7 +542,7 @@ func (b *SessionWorkerBroker) run(ctx context.Context, offer SessionOffer, frame
 
 		currentOfferFrame := initialOfferFrame
 		if restarts > 0 {
-			currentOfferFrame = updateOfferEpoch(initialOfferFrame, 1+restarts)
+			currentOfferFrame = markRecorderRestart(initialOfferFrame)
 		}
 		process, err := b.launcher.Launch(ctx, offer, currentOfferFrame)
 		if currentOfferFrame != nil && &currentOfferFrame[0] != &initialOfferFrame[0] {
@@ -760,7 +824,9 @@ func validWorkerResponse(frame []byte, sessionID string) bool {
 	}
 }
 
-func updateOfferEpoch(frame []byte, epoch int) []byte {
+// Only Core can choose the recording epoch and committed sequence. A process
+// restart may happen within the same lease or after the lease has expired.
+func markRecorderRestart(frame []byte) []byte {
 	var env map[string]any
 	if err := json.Unmarshal(frame, &env); err != nil {
 		return frame
@@ -773,7 +839,10 @@ func updateOfferEpoch(frame []byte, epoch int) []byte {
 	if !ok {
 		return frame
 	}
-	rec["epoch"] = float64(epoch)
+	if rec["enabled"] != true {
+		return frame
+	}
+	rec["refresh_policy"] = true
 	updated, err := json.Marshal(env)
 	if err != nil {
 		return frame
