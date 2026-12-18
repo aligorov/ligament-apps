@@ -1,7 +1,10 @@
+import 'dart:ui' show PointerDeviceKind;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ligament_authenticator/services/call_session_manager.dart';
+import 'package:ligament_authenticator/widgets/app_overlay_host.dart';
 import 'package:ligament_authenticator/widgets/global_call_overlay.dart';
 
 void main() {
@@ -34,6 +37,185 @@ void main() {
 
     tearDown(() {
       manager.endCall();
+    });
+
+    testWidgets('App overlay shows and dismisses call tooltips on mouse hover',
+        (tester) async {
+      var backgroundTaps = 0;
+      final background = find.text('Background action');
+      await tester.pumpWidget(MaterialApp(
+        builder: (_, child) => AppOverlayHost(child: child!),
+        home: Scaffold(
+          body: Center(
+            child: TextButton(
+              onPressed: () => backgroundTaps++,
+              child: const Text('Background action'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(background);
+      expect(backgroundTaps, 1);
+
+      manager.startCall(
+        chatId: 'hover-call',
+        targetUserId: 'peer-42',
+        chatTitle: 'Алексей',
+        isVideo: false,
+      );
+      manager.handleRinging();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      final awayFromControls = tester.getCenter(background);
+      await mouse.addPointer(location: awayFromControls);
+      for (final label in [
+        'Свернуть в мини-окно (PiP)',
+        'Открыть чат',
+        'Завершить вызов',
+      ]) {
+        await mouse.moveTo(tester.getCenter(find.byTooltip(label)));
+        await tester.pump(const Duration(milliseconds: 650));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text(label), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        await mouse.moveTo(awayFromControls);
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text(label), findsNothing);
+      }
+      await mouse.removePointer();
+
+      await tester.tap(find.byTooltip('Свернуть в мини-окно (PiP)'));
+      await tester.pump();
+      expect(manager.displayMode, CallDisplayMode.pip);
+      await tester.tap(background);
+      expect(backgroundTaps, 2);
+
+      manager.endCall();
+      await tester.pump();
+      expect(manager.displayMode, CallDisplayMode.hidden);
+      await tester.tap(background);
+      expect(backgroundTaps, 3);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Connected video controls keep working on hover above Navigator',
+        (tester) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const media = MethodChannel('FlutterWebRTC.Method');
+      const native = MethodChannel('ligament/callkit');
+      const channels = [
+        'FlutterWebRTC.Event',
+        'FlutterWebRTC/Texture1',
+        'FlutterWebRTC/Texture2',
+        'FlutterWebRTC/peerConnectionEventhover-pc',
+      ];
+      var texture = 0;
+      var offered = false;
+      for (final name in channels) {
+        messenger.setMockMethodCallHandler(MethodChannel(name), (_) async => null);
+      }
+      messenger.setMockMethodCallHandler(native, (_) async => true);
+      messenger.setMockMethodCallHandler(media, (call) async {
+        switch (call.method) {
+          case 'createVideoRenderer':
+            return {'textureId': ++texture};
+          case 'getUserMedia':
+            return {'streamId': 'hover-stream', 'audioTracks': [], 'videoTracks': []};
+          case 'createPeerConnection':
+            return {'peerConnectionId': 'hover-pc'};
+          case 'createOffer':
+            return {'type': 'offer', 'sdp': 'v=0\r\n'};
+          default:
+            return null;
+        }
+      });
+      addTearDown(() async {
+        manager.endCall(notifyPeer: false);
+        await manager.disposeRenderers();
+        messenger.setMockMethodCallHandler(media, null);
+        messenger.setMockMethodCallHandler(native, null);
+        for (final name in channels) {
+          messenger.setMockMethodCallHandler(MethodChannel(name), null);
+        }
+      });
+      manager.onSendSignal = (_, __, signal) {
+        if (signal['type'] == 'offer') offered = true;
+        return true;
+      };
+      var backgroundTaps = 0;
+      await tester.pumpWidget(MaterialApp(
+        builder: (_, child) => AppOverlayHost(child: child!),
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.topLeft,
+            child: TextButton(
+              onPressed: () => backgroundTaps++,
+              child: const Text('Background action'),
+            ),
+          ),
+        ),
+      ));
+      manager.startCall(
+          chatId: 'hover-room', chatTitle: 'Connected peer',
+          targetUserId: 'hover-peer', isVideo: true);
+      for (var attempt = 0; attempt < 25 && !offered; attempt++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(offered, isTrue);
+      await manager.handleAnswer('v=0\r\n');
+      await messenger.handlePlatformMessage(
+        'FlutterWebRTC/peerConnectionEventhover-pc',
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'event': 'peerConnectionState', 'state': 'connected',
+        }), (_) {},
+      );
+      await tester.pump();
+      expect(manager.status, CallStatus.connected);
+      expect(tester.takeException(), isNull);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(4, 4));
+      final tooltips = find.byType(Tooltip).evaluate().map(
+        (element) => (element.widget as Tooltip).message,
+      ).whereType<String>().toSet();
+      expect(tooltips, containsAll([
+        'Выключить микрофон', 'Выключить камеру', 'Переключить камеру',
+        'Записать звук разговора', 'Завершить вызов',
+      ]));
+      for (final label in tooltips) {
+        await mouse.moveTo(tester.getCenter(find.byTooltip(label).first));
+        await tester.pump(const Duration(milliseconds: 650));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text(label), findsWidgets, reason: label);
+        expect(tester.takeException(), isNull, reason: label);
+        await mouse.moveTo(const Offset(4, 4));
+        await tester.pump(const Duration(milliseconds: 400));
+      }
+      await mouse.removePointer();
+      await tester.tap(find.byTooltip('Выключить микрофон'));
+      await tester.pump();
+      expect(manager.isMuted, isTrue);
+      await tester.tap(find.byTooltip('Включить микрофон'));
+      await tester.pump();
+      expect(manager.isMuted, isFalse);
+      await tester.tap(find.byTooltip('Выключить камеру'));
+      await tester.pump();
+      expect(manager.isCameraOff, isTrue);
+      await tester.tap(find.byTooltip('Свернуть в мини-окно (PiP)'));
+      await tester.pump();
+      expect(manager.displayMode, CallDisplayMode.pip);
+      await tester.tap(find.text('Background action'));
+      expect(backgroundTaps, 1);
+      manager.endCall(notifyPeer: false);
+      await tester.pump();
+      await tester.tap(find.text('Background action'));
+      expect(backgroundTaps, 2);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('Ringing state: renders top-bar "Завершить" button and bottom hangup button',
