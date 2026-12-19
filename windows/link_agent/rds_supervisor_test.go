@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestRDSSupervisor_Lifecycle(t *testing.T) {
@@ -19,12 +20,17 @@ func TestRDSSupervisor_Lifecycle(t *testing.T) {
 
 	var sentMessagesMu sync.Mutex
 	var sentMessages []map[string]any
+	ended := make(chan struct{})
+	var endOnce sync.Once
 
 	sendToCore := func(msg any) error {
 		sentMessagesMu.Lock()
 		defer sentMessagesMu.Unlock()
 		if m, ok := msg.(map[string]any); ok {
 			sentMessages = append(sentMessages, m)
+			if m["type"] == "rdp_session_end" {
+				endOnce.Do(func() { close(ended) })
+			}
 		}
 		return nil
 	}
@@ -103,6 +109,11 @@ func TestRDSSupervisor_Lifecycle(t *testing.T) {
 
 	// 4. Handle logoff
 	super.HandleSessionLogoff(2, "user_logoff")
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for asynchronous rdp_session_end")
+	}
 
 	sentMessagesMu.Lock()
 	if len(sentMessages) != 2 || sentMessages[1]["type"] != "rdp_session_end" {

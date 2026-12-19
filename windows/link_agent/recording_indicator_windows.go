@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -43,20 +42,10 @@ type recordingPaint struct {
 	Reserved        [32]byte
 }
 
-type recordingTooltip struct {
-	Size, Flags     uint32
-	Window, ID      uintptr
-	Bounds          [4]int32
-	Instance        uintptr
-	Text            *uint16
-	Param, Reserved uintptr
-}
-
 const indicatorClass = "LigamentRecordingIndicator"
 
 // A single opaque, topmost 30-DIP circle with contrasting rims. The whole
-// surface stops recording. Keep the action, requester and expiry in the
-// accessible window title and in the native tooltip.
+// surface stops recording.
 func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, onStop func()) (func(), error) {
 	ready := make(chan error, 1)
 	done := make(chan struct{})
@@ -78,7 +67,6 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 		show := user32.NewProc("ShowWindow")
 		update := user32.NewProc("UpdateWindow")
 		isVisible := user32.NewProc("IsWindowVisible")
-		send := user32.NewProc("SendMessageW")
 		module := kernel32.NewProc("GetModuleHandleW")
 		cursor := user32.NewProc("LoadCursorW")
 		beginPaint := user32.NewProc("BeginPaint")
@@ -88,19 +76,13 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 		brush := gdi32.NewProc("CreateSolidBrush")
 		fill := gdi32.NewProc("FillRgn")
 		workArea := user32.NewProc("SystemParametersInfoW")
-		initControls := windows.NewLazySystemDLL("comctl32.dll").NewProc("InitCommonControlsEx")
 		for _, proc := range []*windows.LazyProc{register, unregister, create, defWindow, destroy, postQuit, post,
-			getMessage, translate, dispatch, show, update, isVisible, send, module, cursor, beginPaint, endPaint,
-			setShape, ellipse, brush, fill, procDeleteObject, workArea, initControls} {
+			getMessage, translate, dispatch, show, update, isVisible, module, cursor, beginPaint, endPaint,
+			setShape, ellipse, brush, fill, procDeleteObject, workArea} {
 			if err := proc.Find(); err != nil {
 				ready <- err
 				return
 			}
-		}
-		controls := [2]uint32{8, 4} // ICC_BAR_CLASSES includes tooltip controls.
-		if ok, _, _ := initControls.Call(uintptr(unsafe.Pointer(&controls))); ok == 0 {
-			ready <- errors.New("recording tooltip unavailable")
-			return
 		}
 		dpi := uintptr(96)
 		if getDPI := user32.NewProc("GetDpiForSystem"); getDPI.Find() == nil {
@@ -177,22 +159,7 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 			return
 		}
 		defer unregister.Call(uintptr(unsafe.Pointer(className)), instance)
-		label := "Ligament Record · Идёт запись экрана. Нажмите, чтобы остановить."
-		if name := strings.Join(strings.Fields(options.RequesterName), " "); name != "" {
-			if text := []rune(name); len(text) > 72 {
-				name = string(text[:72]) + "…"
-			}
-			label += "\nИнициатор — " + name
-		}
-		if !options.ExpiresAt.IsZero() {
-			label += "\nДо " + options.ExpiresAt.Local().Format("15:04")
-		}
-		title, err := windows.UTF16PtrFromString(label)
-		if err != nil {
-			ready <- err
-			return
-		}
-		hwnd, _, err := create.Call(0x00000088, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(title)),
+		hwnd, _, err := create.Call(0x00000088, uintptr(unsafe.Pointer(className)), 0,
 			0x80000000, x, y, size, size, 0, 0, instance, 0)
 		if hwnd == 0 {
 			ready <- fmt.Errorf("recording indicator window: %w", err)
@@ -209,19 +176,6 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 			ready <- errors.New("recording shape not applied")
 			return
 		} // Windows owns the region on success.
-		tipClass, _ := windows.UTF16PtrFromString("tooltips_class32")
-		tip, _, _ := create.Call(8, uintptr(unsafe.Pointer(tipClass)), 0, 0x80000003, 0, 0, 0, 0, hwnd, 0, instance, 0)
-		if tip == 0 {
-			ready <- errors.New("recording tooltip unavailable")
-			return
-		}
-		tool := recordingTooltip{Size: uint32(unsafe.Sizeof(recordingTooltip{})), Flags: 0x11, Window: hwnd, ID: hwnd, Text: title}
-		send.Call(tip, 0x0418, 0, px(330))                           // TTM_SETMAXTIPWIDTH
-		send.Call(tip, 0x0432, 0, uintptr(unsafe.Pointer(&tool)))    // TTM_ADDTOOLW has no result value.
-		if count, _, _ := send.Call(tip, 0x040d, 0, 0); count == 0 { // TTM_GETTOOLCOUNT
-			ready <- errors.New("recording tooltip not attached")
-			return
-		}
 		show.Call(hwnd, 4) // SW_SHOWNOACTIVATE
 		update.Call(hwnd)
 		if visible, _, _ := isVisible.Call(hwnd); visible == 0 || !painted {
@@ -246,7 +200,6 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 			translate.Call(uintptr(unsafe.Pointer(&message)))
 			dispatch.Call(uintptr(unsafe.Pointer(&message)))
 		}
-		runtime.KeepAlive(title)
 	}()
 	select {
 	case err := <-ready:

@@ -5,7 +5,6 @@ package linkagent
 import (
 	"os"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -43,26 +42,6 @@ func TestRecordingIndicatorVisibleCircleAndStop(t *testing.T) {
 			user32.NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 			if hwnd == 0 || int(pid) != os.Getpid() {
 				t.Fatal("test window not found")
-			}
-			var tip uintptr
-			getWindow, getClass := user32.NewProc("GetWindow"), user32.NewProc("GetClassNameW")
-			enumWindows := user32.NewProc("EnumWindows")
-			enum := syscall.NewCallback(func(candidate, _ uintptr) uintptr {
-				owner, _, _ := getWindow.Call(candidate, 4) // GW_OWNER
-				var name [64]uint16
-				getClass.Call(candidate, uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)))
-				if owner == hwnd && windows.UTF16ToString(name[:]) == "tooltips_class32" {
-					tip = candidate
-					return 0
-				}
-				return 1
-			})
-			enumWindows.Call(enum, 0)
-			if tip == 0 {
-				t.Fatal("recording tooltip not found")
-			}
-			if count, _, _ := user32.NewProc("SendMessageW").Call(tip, 0x040d, 0, 0); count == 0 {
-				t.Fatal("recording tooltip has no attached text")
 			}
 			if visible, _, _ := user32.NewProc("IsWindowVisible").Call(hwnd); visible == 0 {
 				t.Fatal("invisible indicator")
