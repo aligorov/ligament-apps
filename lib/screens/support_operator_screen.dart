@@ -1037,9 +1037,18 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     if (widget.isLink) {
       unawaited(_performLinkIceRestart());
     } else {
-      unawaited(
-          _runOperatorTask('trigger_ice_restart', _peerConnection!.restartIce));
-      _sendWsSignal({'type': 'request_offer', 'iceRestart': true});
+      unawaited(_runOperatorTask('trigger_ice_restart', () async {
+        final peer = _peerConnection;
+        final auth = _auth;
+        if (peer == null || auth == null) return;
+        final servers = await auth.refreshIceServers();
+        if (!_canRestartIce || _peerConnection != peer) return;
+        await peer.setConfiguration({...peer.getConfiguration, 'iceServers': servers});
+        if (!_canRestartIce || _peerConnection != peer) return;
+        await peer.restartIce();
+        if (!_canRestartIce || _peerConnection != peer) return;
+        _sendWsSignal({'type': 'request_offer', 'iceRestart': true});
+      }));
     }
   }
 
@@ -1058,10 +1067,14 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         _linkSessionId == sessionId;
     _linkIceRestartAttempt = attempt;
     try {
+      final servers = await api.getLinkIceServers();
+      if (!isCurrent()) return;
+      await peer!.setConfiguration({...peer.getConfiguration, 'iceServers': servers});
+      if (!isCurrent()) return;
       if (_dataChannel == null ||
           _dataChannel!.state == RTCDataChannelState.RTCDataChannelClosed) {
         try {
-          final channel = await peer!.createDataChannel(
+          final channel = await peer.createDataChannel(
             'link-control-v1',
             RTCDataChannelInit()..ordered = true,
           );
@@ -1072,7 +1085,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
               fields: {'phase': 'recreate_data_channel', 'result': 'failed'});
         }
       }
-      final offer = await peer!.createOffer({'iceRestart': true});
+      final offer = await peer.createOffer({'iceRestart': true});
       if (!isCurrent()) return;
       await peer.setLocalDescription(offer);
       if (!isCurrent()) return;
@@ -1503,18 +1516,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       logStep('ready');
       if (_isCleanedUp || attempt != _linkAttemptGeneration) return;
       _remoteRenderer.onFirstFrameRendered = _markFrameReady;
-      List<Map<String, dynamic>> iceServers = [];
       beginStep('get_ice');
-      try {
-        iceServers = await api.getLinkIceServers();
-        logStep('ready', fields: {'ice_servers': iceServers.length});
-      } catch (e) {
-        _logConnection('operator.exception',
-            error: e, fields: {'phase': 'begin_step', 'result': 'failed'});
-        logStep('fallback',
-            error: e, fields: {'ice_servers': auth.iceServers.length});
-        iceServers = auth.iceServers;
-      }
+      final iceServers = await api.getLinkIceServers();
+      logStep('ready', fields: {'ice_servers': iceServers.length});
       if (_isCleanedUp || attempt != _linkAttemptGeneration) return;
 
       beginStep('peer_create');
@@ -2488,16 +2492,15 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   Future<void> _setupPeerConnection() async {
     final auth = context.read<AuthState>();
+    final servers = await auth.refreshIceServers();
+    if (!mounted || _isCleanedUp || _sessionTerminatedHandled) return;
     final config = <String, dynamic>{
-      // A-3 (аудит 2026-10-12): ICE-серверы только из /api/v1/app/config
-      // сервера (B-1). Захардкоженные публичные STUN-фолбэки удалены —
-      // fail-closed: пусто значит пусто.
-      'iceServers': auth.iceServers,
+      'iceServers': servers,
       'sdpSemantics': 'unified-plan',
     };
 
     _logConnection('operator.peer.create',
-        fields: {'result': 'begin', 'ice_servers': auth.iceServers.length});
+        fields: {'result': 'begin', 'ice_servers': servers.length});
     _peerConnection = await createPeerConnection(config);
     _logConnection('operator.peer.create', fields: {'result': 'ready'});
     await _kickstartDesktopPlayout();

@@ -166,4 +166,98 @@ void main() {
       expect(event['payload']['call_id'], freshId);
     }
   });
+
+  test('Chat fetches ICE before peers and restarts without adding public STUN',
+      () async {
+    final manager = CallSessionManager.instance;
+    manager.endCall(notifyPeer: false);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const native = MethodChannel('ligament/callkit');
+    const media = MethodChannel('FlutterWebRTC.Method');
+    const events = [
+      'FlutterWebRTC.Event',
+      'FlutterWebRTC/Texture1',
+      'FlutterWebRTC/Texture2',
+      'FlutterWebRTC/peerConnectionEventfresh-pc',
+    ];
+    for (final name in events) {
+      messenger.setMockMethodCallHandler(MethodChannel(name), (_) async => null);
+    }
+    messenger.setMockMethodCallHandler(native,
+        (call) async => call.method == 'ensurePermissions' ? true : null);
+    var texture = 0;
+    final configurations = <Map<String, dynamic>>[];
+    messenger.setMockMethodCallHandler(media, (call) async {
+      switch (call.method) {
+        case 'createVideoRenderer':
+          return {'textureId': ++texture};
+        case 'getUserMedia':
+          return {'streamId': 'local-stream'};
+        case 'createPeerConnection':
+          final args = call.arguments as Map;
+          configurations.add(Map<String, dynamic>.from(args['configuration'] as Map));
+          return {'peerConnectionId': 'fresh-pc'};
+        case 'setConfiguration':
+          final args = call.arguments as Map;
+          configurations.add(Map<String, dynamic>.from(args['configuration'] as Map));
+          return null;
+        case 'createOffer':
+          return {'type': 'offer', 'sdp': 'v=0\r\n'};
+        default:
+          return null;
+      }
+    });
+    addTearDown(() async {
+      manager.endCall(notifyPeer: false);
+      manager.onFetchIceServers = null;
+      manager.setConfiguredIceServers([]);
+      await manager.disposeRenderers();
+      for (final name in events) {
+        messenger.setMockMethodCallHandler(MethodChannel(name), null);
+      }
+      messenger.setMockMethodCallHandler(media, null);
+      messenger.setMockMethodCallHandler(native, null);
+    });
+    var fetches = 0;
+    final fresh = <Map<String, dynamic>>[
+      {
+        'urls': ['turns:relay.example.test:443?transport=tcp'],
+        'username': 'fresh-subject',
+        'credential': 'fresh-credential',
+      }
+    ];
+    manager.setConfiguredIceServers([
+      {
+        'urls': ['stun:old.example.test:3478']
+      }
+    ]);
+    manager.onFetchIceServers = () async => ++fetches == 1 ? fresh : [];
+    final offered = Completer<void>();
+    manager.onSendSignal = (_, __, signal) {
+      if (signal['type'] == 'offer' && !offered.isCompleted) offered.complete();
+      return true;
+    };
+    manager.startCall(
+        chatId: 'room',
+        chatTitle: 'ICE',
+        targetUserId: 'peer',
+        isVideo: false);
+    await offered.future.timeout(const Duration(seconds: 5));
+    expect(fetches, 1);
+    expect(configurations.single['iceServers'], fresh);
+
+    await messenger.handlePlatformMessage(
+        'FlutterWebRTC/peerConnectionEventfresh-pc',
+        const StandardMethodCodec().encodeSuccessEnvelope(
+            {'event': 'peerConnectionState', 'state': 'connected'}),
+        (_) {});
+    await Future<void>.delayed(Duration.zero);
+    expect(manager.status, CallStatus.connected);
+    await manager.performIceRestart();
+    expect(fetches, 2);
+    expect(configurations.last['iceServers'], isEmpty);
+    expect(configurations.last['bundlePolicy'], 'max-bundle');
+    expect(configurations.last['sdpSemantics'], 'unified-plan');
+  });
 }

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ligament_authenticator/api/client.dart';
 import 'package:ligament_authenticator/services/auth_state.dart';
+import 'package:ligament_authenticator/services/call_session_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -270,12 +271,25 @@ void main() {
       () async {
     final client = _FakeApiClient();
     final auth = makeAuth(client);
+    final ice = <Map<String, dynamic>>[
+      {
+        'urls': ['turns:old.example.test:443?transport=tcp'],
+        'username': 'old-user',
+        'credential': 'old-password',
+      }
+    ];
+    auth.iceServers = ice;
+    auth.support.setIceServers(ice);
+    CallSessionManager.instance.setConfiguredIceServers(ice);
     secureStore['auth_token'] = 'persistent-secret';
     failSecureDelete = true;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('server_url', client.baseUrl);
 
     await auth.logout();
+    expect(auth.iceServers, isEmpty);
+    expect(auth.support.effectiveIceServers, isEmpty);
+    expect(CallSessionManager.instance.configuredIceServers, isEmpty);
     expect(secureStore['auth_token'], 'persistent-secret');
     expect(prefs.getBool('auth_logged_out'), isTrue);
 

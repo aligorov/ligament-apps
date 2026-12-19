@@ -15,6 +15,8 @@ import 'telemetry_service.dart';
 import 'link_host_recorder.dart';
 import 'debug_log_service.dart';
 
+export '../models/ice_server_config.dart' show parseIceServersConfig;
+
 /// Fixed protocol labels only: never echo arbitrary wire values or contents.
 String supportDebugMessageType(Object? value) => const {
       'candidate',
@@ -276,47 +278,6 @@ enum SupportSessionState {
   ended,
 }
 
-/// Разбор ICE-серверов из ответа /api/v1/app/config.
-///
-/// Ожидаемый формат поля ice_servers:
-///   [{"urls": ["turn:host:3478", "stun:..."], "username": "...", "credential": "..."}, ...]
-/// urls может быть строкой или массивом; username/credential опциональны.
-/// Возвращает пустой список, если поле отсутствует/невалидно — пустой список
-/// и используется (A-3: никаких публичных emergency-фолбэков, fail-closed).
-List<Map<String, dynamic>> parseIceServersConfig(Map<String, dynamic>? config) {
-  if (config == null) return const [];
-  final raw = config['ice_servers'];
-  if (raw is! List) return const [];
-  final result = <Map<String, dynamic>>[];
-  for (final item in raw) {
-    if (item is! Map) continue;
-    final urlsRaw = item['urls'];
-    List<String> urls = const [];
-    if (urlsRaw is List) {
-      urls = urlsRaw
-          .map((e) => e?.toString() ?? '')
-          .where((u) => _isValidIceUrl(u))
-          .toList();
-    } else if (urlsRaw is String && _isValidIceUrl(urlsRaw)) {
-      urls = [urlsRaw];
-    }
-    if (urls.isEmpty) continue;
-    result.add({
-      'urls': urls,
-      if (item['username'] != null) 'username': item['username'].toString(),
-      if (item['credential'] != null)
-        'credential': item['credential'].toString(),
-    });
-  }
-  return result;
-}
-
-bool _isValidIceUrl(String url) {
-  return url.startsWith('stun:') ||
-      url.startsWith('turn:') ||
-      url.startsWith('turns:');
-}
-
 enum ScreenRecording { off, waiting, recording, gap, unavailable }
 
 /// Сервис управления WebRTC экраном и вводом для удаленной поддержки (SOS).
@@ -392,9 +353,9 @@ class SupportService extends ChangeNotifier {
 
   /// Устанавливает ICE-серверы из корпоративного конфига/ядра.
   void setIceServers(List<Map<String, dynamic>>? servers) {
-    if (servers != null && servers.isNotEmpty) {
-      _iceServersFromConfig = servers;
-    }
+    _iceServersFromConfig = servers == null
+        ? null
+        : List<Map<String, dynamic>>.from(servers);
   }
 
   SupportSessionState _state = SupportSessionState.idle;
@@ -1048,39 +1009,9 @@ class SupportService extends ChangeNotifier {
     _logSupport('support.capture.start', fields: {'result': 'begin'});
 
     try {
-      // ICE-серверы берутся только с корпоративного сервера
-      // (/api/v1/app/ice-servers или конфиг): захардкоженные публичные
-      // STUN-фолбэки удалены (A-3, аудит 2026-10-12, fail-closed).
-      if (_iceServersFromConfig == null || _iceServersFromConfig!.isEmpty) {
-        try {
-          final iceRaw = await api.getIceServers();
-          final parsed = parseIceServersConfig({'ice_servers': iceRaw});
-          if (parsed.isNotEmpty) {
-            setIceServers(parsed);
-          }
-        } catch (e) {
-          _logSupport('support.capture.failed', error: e, fields: {
-            'phase': phase,
-            'duration_ms': watch.elapsedMilliseconds,
-            'result': 'failed'
-          });
-        }
-        if (_iceServersFromConfig == null || _iceServersFromConfig!.isEmpty) {
-          try {
-            final cfg = await api.getConfig();
-            final parsed = parseIceServersConfig(cfg);
-            if (parsed.isNotEmpty) {
-              setIceServers(parsed);
-            }
-          } catch (e) {
-            _logSupport('support.capture.failed', error: e, fields: {
-              'phase': phase,
-              'duration_ms': watch.elapsedMilliseconds,
-              'result': 'failed'
-            });
-          }
-        }
-      }
+      final servers = await api.getIceServers();
+      _requireCaptureEpoch(epoch);
+      setIceServers(servers);
       final rtcConfig = <String, dynamic>{
         'iceServers': effectiveIceServers,
         'sdpSemantics': 'unified-plan',
@@ -1395,6 +1326,16 @@ class SupportService extends ChangeNotifier {
     if (pc == null || _activeSessionId == null) return;
     try {
       if (iceRestart) {
+        final api = _api;
+        if (api == null) return;
+        final epoch = _captureEpoch;
+        final servers = await api.getIceServers();
+        _requireCaptureEpoch(epoch);
+        if (_peerConnection != pc) return;
+        setIceServers(servers);
+        await pc.setConfiguration({...pc.getConfiguration, 'iceServers': servers});
+        _requireCaptureEpoch(epoch);
+        if (_peerConnection != pc) return;
         try {
           await pc.restartIce();
         } catch (e) {

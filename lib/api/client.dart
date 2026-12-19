@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import '../app_version.dart';
 import '../models/call_recording.dart';
 import '../models/meeting.dart';
+import '../models/ice_server_config.dart';
 import '../models/link_enrollment_credential.dart';
 import '../services/debug_log_service.dart';
 
@@ -2560,42 +2561,22 @@ class ApiClient {
   /// Получение STUN/TURN серверов для WebRTC удаленной помощи:
   /// GET /api/v1/app/ice-servers
   Future<List<Map<String, dynamic>>> getIceServers() async {
-    try {
-      final res = await _get(
-        _cleanUrl('/api/v1/app/ice-servers'),
-        headers: _headers(),
-      );
-      if (res.statusCode == 200) {
-        final data =
-            jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-        final raw = data['ice_servers'];
-        if (raw is List) {
-          return raw.whereType<Map<String, dynamic>>().toList();
-        }
-      }
-    } catch (_) {}
-    return const [];
-  }
-
-  /// Link must not silently start without TURN after a configuration request
-  /// fails: otherwise a network error is misreported as a remote host failure.
-  Future<List<Map<String, dynamic>>> getLinkIceServers() async {
     final res =
         await _get(_cleanUrl('/api/v1/app/ice-servers'), headers: _headers());
     if (res.statusCode != 200) {
-      throw ApiException(res.statusCode, 'link_ice_configuration_unavailable');
+      throw ApiException(res.statusCode, 'ice_configuration_unavailable');
     }
     if (res.bodyBytes.length > 64 * 1024) {
-      throw const FormatException('Link ICE configuration exceeds size limit');
+      throw const FormatException('ICE configuration exceeds size limit');
     }
     final decoded = jsonDecode(utf8.decode(res.bodyBytes));
-    if (decoded is! Map || decoded['ice_servers'] is! List) {
-      throw const FormatException('Invalid Link ICE configuration');
+    if (decoded is! Map) {
+      throw const FormatException('Invalid ICE configuration');
     }
-    final raw = decoded['ice_servers'] as List;
-    if (raw.length > 32 || raw.any((entry) => entry is! Map)) {
-      throw const FormatException('Invalid Link ICE server list');
-    }
-    return raw.map((entry) => Map<String, dynamic>.from(entry as Map)).toList();
+    return decodeIceServers(decoded['ice_servers']);
   }
+
+  /// Link and Chat use the same authoritative authenticated configuration.
+  Future<List<Map<String, dynamic>>> getLinkIceServers() => getIceServers();
+
 }

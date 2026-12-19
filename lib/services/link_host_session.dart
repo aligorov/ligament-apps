@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../api/client.dart';
+import '../models/ice_server_config.dart';
 import 'input_injector.dart';
 import 'link_host_readiness.dart';
 import 'link_host_recorder.dart';
@@ -44,7 +45,8 @@ abstract interface class LinkHostPeer {
     required void Function() onFailure,
   });
 
-  Future<String> renegotiateOffer(String offerSdp);
+  Future<String> renegotiateOffer(String offerSdp,
+      {List<Map<String, dynamic>>? iceServers});
   Future<void> addRemoteCandidate(Map<String, dynamic> candidate);
   Future<void> close();
 }
@@ -315,7 +317,11 @@ class LinkHostSession {
               sdp.isNotEmpty &&
               utf8.encode(sdp).length <= maxOfferSdpBytes) {
             try {
-              final answer = await peer.renegotiateOffer(sdp);
+              final servers = signal.containsKey('ice_servers')
+                  ? decodeIceServers(signal['ice_servers'])
+                  : null;
+              final answer =
+                  await peer.renegotiateOffer(sdp, iceServers: servers);
               if (!_closed &&
                   answer.isNotEmpty &&
                   utf8.encode(answer).length <= maxOfferSdpBytes) {
@@ -938,19 +944,12 @@ Future<void> _runConnectedLinkHostWorker(
     mandatoryRecording: recordingConfig.mandatory,
     policyReason: recordingConfig.policyReason,
   );
-  final iceServers = <Map<String, dynamic>>[];
-  if (iceRaw is List) {
-    if (iceRaw.length > LinkHostSession.maxIceServers) {
-      await unixTransport?.close();
-      throw const FormatException('Too many Link ICE servers');
-    }
-    for (final entry in iceRaw) {
-      if (entry is! Map) {
-        await unixTransport?.close();
-        throw const FormatException('Invalid Link ICE server');
-      }
-      iceServers.add(Map<String, dynamic>.from(entry));
-    }
+  final List<Map<String, dynamic>> iceServers;
+  try {
+    iceServers = decodeIceServers(iceRaw ?? const []);
+  } on FormatException {
+    await unixTransport?.close();
+    rethrow;
   }
   Future<void> outgoing = Future<void>.value();
   late final LinkHostSession session;
@@ -1919,11 +1918,12 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     _peer = peer;
     var peerConnected = false;
     void markPeerConnected(String origin) {
-      if (peerConnected || _closed) return;
-      peerConnected = true;
-      _peerLog('link.connected', fields: {'origin': origin});
+      if (_closed) return;
       _connectionGraceTimer?.cancel();
       _connectionGraceTimer = null;
+      if (peerConnected) return;
+      peerConnected = true;
+      _peerLog('link.connected', fields: {'origin': origin});
       InputInjector.instance.setKeepSessionAwake(true);
       if (!kIsWeb && Platform.isWindows) {
         _desktopSwitchTimer?.cancel();
@@ -2139,13 +2139,18 @@ class FlutterLinkHostPeer implements LinkHostPeer {
   }
 
   @override
-  Future<String> renegotiateOffer(String offerSdp) async {
+  Future<String> renegotiateOffer(String offerSdp,
+      {List<Map<String, dynamic>>? iceServers}) async {
     final peer = _peer;
     if (_closed || peer == null) {
       throw StateError('Link host peer is not active');
     }
     _connectionGraceTimer?.cancel();
     _connectionGraceTimer = null;
+    if (iceServers != null) {
+      await _peerStep('ice_refresh',
+          () => peer.setConfiguration({...peer.getConfiguration, 'iceServers': iceServers}));
+    }
     await _peerStep(
         'set_remote',
         () => peer

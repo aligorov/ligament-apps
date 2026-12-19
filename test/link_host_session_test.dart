@@ -35,12 +35,15 @@ class _FakeLinkHostPeer implements LinkHostPeer {
   }
 
   @override
-  Future<String> renegotiateOffer(String offerSdp) async {
+  Future<String> renegotiateOffer(String offerSdp,
+      {List<Map<String, dynamic>>? iceServers}) async {
     renegotiatedOffers.add(offerSdp);
+    renegotiatedIceServers.add(iceServers);
     return 'v=0 answer-renegotiated';
   }
 
   final List<String> renegotiatedOffers = [];
+  final List<List<Map<String, dynamic>>?> renegotiatedIceServers = [];
 
   @override
   Future<void> addRemoteCandidate(Map<String, dynamic> candidate) async {
@@ -352,6 +355,38 @@ void main() {
     expect(sent.last['type'], 'session_answer');
     expect((sent.last['payload'] as Map)['sdp'], 'v=0 answer-renegotiated');
     expect(session.isClosed, isFalse);
+  });
+
+  test('restart applies fresh server ICE, accepts [], and supports old Core',
+      () async {
+    final peer = _FakeLinkHostPeer();
+    final session = LinkHostSession(
+      sessionId: _sessionId,
+      accessMode: 'view',
+      peer: peer,
+      send: (_) async {},
+    );
+    addTearDown(session.close);
+    await session.start(offerSdp: _viewOffer, iceServers: const []);
+    final fresh = <Map<String, dynamic>>[
+      {
+        'urls': ['turns:relay.example.test:443?transport=tcp'],
+        'username': 'fresh-subject',
+        'credential': 'fresh-password',
+      }
+    ];
+    for (final servers in [fresh, <Map<String, dynamic>>[], null]) {
+      await session.receive({
+        'type': 'signal',
+        'session_id': _sessionId,
+        'signal': {
+          'type': 'ice_restart',
+          'sdp': _viewOffer,
+          if (servers != null) 'ice_servers': servers,
+        },
+      });
+    }
+    expect(peer.renegotiatedIceServers, [fresh, [], null]);
   });
 
   test('isValidControlInput validates all 6 operator toolbar commands', () {

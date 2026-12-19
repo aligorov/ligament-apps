@@ -291,22 +291,30 @@ class AuthState extends ChangeNotifier {
   AuthState() {
     // A-04/A-05: доставка намерения autoshare от службы или второго экземпляра
     localDetect.onAutoshare = (sessionId) => requestAutoshare(sessionId);
-    CallSessionManager.instance.onFetchIceServers = () async {
-      if (iceServers.isNotEmpty) return iceServers;
-      final client = api;
-      if (client == null) return const [];
-      try {
-        final raw = await client.getIceServers();
-        final ice = parseIceServersConfig({'ice_servers': raw});
-        if (ice.isNotEmpty) {
-          iceServers = ice;
-          support.setIceServers(ice);
-          CallSessionManager.instance.setConfiguredIceServers(ice);
-          return ice;
-        }
-      } catch (_) {}
-      return const [];
-    };
+    CallSessionManager.instance.onFetchIceServers = refreshIceServers;
+  }
+
+  void _setIceServers(List<Map<String, dynamic>> servers) {
+    iceServers = List<Map<String, dynamic>>.from(servers);
+    support.setIceServers(servers);
+    CallSessionManager.instance.setConfiguredIceServers(servers);
+  }
+
+  /// Credentials belong to the current authenticated Core session. Fetch them
+  /// before each new connection or ICE restart, including an explicit [].
+  Future<List<Map<String, dynamic>>> refreshIceServers() async {
+    final client = api;
+    final expectedEpoch = _authEpoch;
+    final expectedToken = token;
+    if (client == null || expectedToken == null || !isLoggedIn) {
+      throw StateError('No active session for ICE configuration');
+    }
+    final servers = await client.getIceServers();
+    if (!_isCurrentAuthClient(client, expectedEpoch, expectedToken)) {
+      throw StateError('ICE configuration belongs to a previous session');
+    }
+    _setIceServers(servers);
+    return iceServers;
   }
 
   /// Токен сессии устройства хранится в безопасном хранилище
@@ -1500,10 +1508,12 @@ class AuthState extends ChangeNotifier {
 
   Future<void> setServerUrl(String url) async {
     cancelLoginAttempts();
+    _authEpoch++;
+    _setIceServers(const []);
     serverUrl = url.trim();
+    api = ApiClient(baseUrl: serverUrl!);
     final prefs = await SharedPreferences.getInstance();
     await _traceAwait('set_server', 'preferences', () => prefs.setString('server_url', serverUrl!));
-    api = ApiClient(baseUrl: serverUrl!);
     notifyListeners();
   }
 
@@ -1721,6 +1731,7 @@ class AuthState extends ChangeNotifier {
       return;
     }
 
+    _setIceServers(const []);
     client.token = respToken;
     token = respToken;
     currentUser = Map<String, dynamic>.from(respUser);
@@ -1791,6 +1802,7 @@ class AuthState extends ChangeNotifier {
 
   Future<void> logout() async {
     _authEpoch++;
+    _setIceServers(const []);
     _loginGeneration++;
     _committedLoginGeneration = 0;
     // Сначала durable tombstone: даже failed secure-storage delete и
@@ -2190,21 +2202,13 @@ class AuthState extends ChangeNotifier {
       relays = freshRelays;
       notifyListeners();
       // ICE-серверы (STUN/TURN) для WebRTC удаленной помощи и чата (B-1)
-      final iceFromCfg = parseIceServersConfig(cfg);
-      if (iceFromCfg.isNotEmpty) {
-        iceServers = iceFromCfg;
-        support.setIceServers(iceFromCfg);
-        CallSessionManager.instance.setConfiguredIceServers(iceFromCfg);
+      if (cfg.containsKey('ice_servers')) {
+        _setIceServers(parseIceServersConfig(cfg));
       }
       try {
-        final iceRaw = await client.getIceServers();
+        final servers = await client.getIceServers();
         if (!_isCurrentAuthClient(client, expectedEpoch, expectedToken)) return;
-        final ice = parseIceServersConfig({'ice_servers': iceRaw});
-        if (ice.isNotEmpty) {
-          iceServers = ice;
-          support.setIceServers(ice);
-          CallSessionManager.instance.setConfiguredIceServers(ice);
-        }
+        _setIceServers(servers);
       } catch (e) {
         debugPrint('auth_state: ошибка получения ice-servers: $e');
       }
@@ -3135,6 +3139,8 @@ class AuthState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _authEpoch++;
+    _setIceServers(const []);
     _loginGeneration++;
     _pollingTimer?.cancel();
     _appUpdateTimer?.cancel();

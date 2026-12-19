@@ -103,7 +103,7 @@ void main() {
       expect(parseIceServersConfig({'ice_servers': null}), isEmpty);
     });
 
-    test('невалидные urls отбрасываются', () {
+    test('невалидная ICE-конфигурация не применяется частично', () {
       final cfg = {
         'ice_servers': [
           {'urls': 'http://evil.example.com'},
@@ -113,8 +113,7 @@ void main() {
         ],
       };
       final res = parseIceServersConfig(cfg);
-      expect(res, hasLength(1));
-      expect(res[0]['urls'], ['stun:ok.local:3478']);
+      expect(res, isEmpty);
     });
   });
 }

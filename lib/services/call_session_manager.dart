@@ -170,16 +170,6 @@ class CallSessionManager extends ChangeNotifier {
   RTCVideoRenderer? _remoteRenderer;
   Future<void>? _initializingRenderers;
 
-  static const List<Map<String, dynamic>> defaultStunServers = [
-    {
-      'urls': [
-        'stun:stun.l.google.com:19302',
-        'stun:stun1.l.google.com:19302',
-        'stun:stun.cloudflare.com:3478',
-      ],
-    },
-  ];
-
   bool _pendingAcceptOnOffer = false;
   String _localSdp = '';
   String _remoteSdp = '';
@@ -377,25 +367,15 @@ class CallSessionManager extends ChangeNotifier {
     } catch (_) {}
   }
 
-  List<Map<String, dynamic>> _buildEffectiveIceServers(List<Map<String, dynamic>> passedServers) {
-    final effectiveServers = List<Map<String, dynamic>>.from(
-      passedServers.isNotEmpty ? passedServers : _configuredIceServers,
-    );
-
-    final hasStun = effectiveServers.any((s) {
-      final urls = s['urls'];
-      if (urls is List) {
-        return urls.any((u) => u.toString().startsWith('stun:'));
-      } else if (urls is String) {
-        return urls.startsWith('stun:');
-      }
-      return false;
-    });
-
-    if (!hasStun) {
-      effectiveServers.addAll(defaultStunServers);
+  Future<List<Map<String, dynamic>>> _freshIceServers(
+      [List<Map<String, dynamic>> passedServers = const []]) async {
+    final fetch = onFetchIceServers;
+    if (fetch != null) {
+      final servers = await fetch();
+      return List<Map<String, dynamic>>.from(servers);
     }
-    return effectiveServers;
+    return List<Map<String, dynamic>>.from(
+        passedServers.isNotEmpty ? passedServers : _configuredIceServers);
   }
 
   /// Callback для отправки WebRTC сигналинга (offer, answer, candidate, hangup, rejected, busy)
@@ -735,17 +715,7 @@ class CallSessionManager extends ChangeNotifier {
 
       unawaited(_sound.startRingback(isVideo: _isVideo));
 
-      var effectiveServers = _buildEffectiveIceServers(iceServers);
-
-      if (effectiveServers.length == defaultStunServers.length && onFetchIceServers != null) {
-        try {
-          final fetched = await onFetchIceServers!();
-          if (fetched.isNotEmpty) {
-            _configuredIceServers = List<Map<String, dynamic>>.from(fetched);
-            effectiveServers = _buildEffectiveIceServers(fetched);
-          }
-        } catch (_) {}
-      }
+      final effectiveServers = await _freshIceServers(iceServers);
       if (!isStillActive()) return;
 
       final configuration = <String, dynamic>{
@@ -905,6 +875,10 @@ class CallSessionManager extends ChangeNotifier {
     if (pc == null || _status != CallStatus.connected || _isRestartingIce) return;
     _isRestartingIce = true;
     try {
+      final servers = await _freshIceServers();
+      if (_peerConnection != pc || _status != CallStatus.connected) return;
+      await pc.setConfiguration({...pc.getConfiguration, 'iceServers': servers});
+      if (_peerConnection != pc || _status != CallStatus.connected) return;
       final offer = await pc.createOffer({'iceRestart': true});
       if (_peerConnection != pc || _status != CallStatus.connected) return;
       final optimizedSdp = optimizeOpusSdp(offer.sdp ?? '');
@@ -935,6 +909,10 @@ class CallSessionManager extends ChangeNotifier {
     final pc = _peerConnection;
     if (sdp.isEmpty || pc == null) return;
     try {
+      final servers = await _freshIceServers();
+      if (_peerConnection != pc) return;
+      await pc.setConfiguration({...pc.getConfiguration, 'iceServers': servers});
+      if (_peerConnection != pc) return;
       _remoteSdp = sdp;
       await pc.setRemoteDescription(
         RTCSessionDescription(sdp, 'offer'),
@@ -1201,17 +1179,7 @@ class CallSessionManager extends ChangeNotifier {
       await _audioRoute.applyRouting(isVideo: _isVideo, forceSpeaker: _audioRoute.isSpeaker);
       if (!isStillActive()) return;
 
-      var effectiveServers = _buildEffectiveIceServers(iceServers);
-
-      if (effectiveServers.length == defaultStunServers.length && onFetchIceServers != null) {
-        try {
-          final fetched = await onFetchIceServers!();
-          if (fetched.isNotEmpty) {
-            _configuredIceServers = List<Map<String, dynamic>>.from(fetched);
-            effectiveServers = _buildEffectiveIceServers(fetched);
-          }
-        } catch (_) {}
-      }
+      final effectiveServers = await _freshIceServers(iceServers);
       if (!isStillActive()) return;
 
       final configuration = <String, dynamic>{
@@ -1841,18 +1809,7 @@ class CallSessionManager extends ChangeNotifier {
     _recordingTimer = Timer(const Duration(seconds: 18), _retryRecording);
     notifyListeners();
     try {
-      var servers = _buildEffectiveIceServers(const []);
-      if (_configuredIceServers.isEmpty && onFetchIceServers != null) {
-        try {
-          final fetched = await onFetchIceServers!();
-          if (!active()) return;
-          if (fetched.isNotEmpty) {
-            servers = _buildEffectiveIceServers(fetched);
-          }
-        } catch (e) {
-          DebugLogService.instance.record('call.recording.fetch_ice_failed', error: e);
-        }
-      }
+      final servers = await _freshIceServers();
       if (!active()) return;
       final pc = await createPeerConnection({
         'iceServers': servers,

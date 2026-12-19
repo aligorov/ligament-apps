@@ -32,7 +32,8 @@ class _Peer implements LinkHostPeer {
   }
 
   @override
-  Future<String> renegotiateOffer(String offerSdp) async =>
+  Future<String> renegotiateOffer(String offerSdp,
+      {List<Map<String, dynamic>>? iceServers}) async =>
       'private-answer-secret';
 
   @override
