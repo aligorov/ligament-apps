@@ -216,8 +216,9 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 			return
 		}
 		tool := recordingTooltip{Size: uint32(unsafe.Sizeof(recordingTooltip{})), Flags: 0x11, Window: hwnd, ID: hwnd, Text: title}
-		send.Call(tip, 0x0418, 0, px(330)) // TTM_SETMAXTIPWIDTH
-		if ok, _, _ := send.Call(tip, 0x0432, 0, uintptr(unsafe.Pointer(&tool))); ok == 0 {
+		send.Call(tip, 0x0418, 0, px(330))                           // TTM_SETMAXTIPWIDTH
+		send.Call(tip, 0x0432, 0, uintptr(unsafe.Pointer(&tool)))    // TTM_ADDTOOLW has no result value.
+		if count, _, _ := send.Call(tip, 0x040d, 0, 0); count == 0 { // TTM_GETTOOLCOUNT
 			ready <- errors.New("recording tooltip not attached")
 			return
 		}
