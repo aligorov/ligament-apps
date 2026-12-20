@@ -3,6 +3,7 @@ import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ligament_authenticator/models/call_recording.dart';
 import 'package:ligament_authenticator/services/call_session_manager.dart';
 import 'package:ligament_authenticator/widgets/app_overlay_host.dart';
 import 'package:ligament_authenticator/widgets/global_call_overlay.dart';
@@ -177,6 +178,31 @@ void main() {
       );
       await tester.pump();
       expect(manager.status, CallStatus.connected);
+      expect(find.byTooltip('Записать звонок'), findsNothing);
+      final id = manager.currentCallId;
+      var commands = 0;
+      manager.onToggleRecording = (call, {required record, bool isVideo = false}) async {
+        commands++;
+        expect(call, id);
+        expect(record, isTrue);
+        expect(isVideo, isTrue);
+        return CallRecordingState(id, true, intervalId: 'manual', canRecord: true);
+      };
+      addTearDown(() => manager.onToggleRecording = null);
+      await manager.toggleRecording();
+      manager.handleRecordingState(CallRecordingState(id, false,
+          mandatory: true, failed: true), reconciled: true);
+      await tester.pump();
+      expect(find.textContaining('Не удалось запустить обязательную запись'), findsOneWidget);
+      manager.handleRecordingState(CallRecordingState(id, true,
+          intervalId: 'auto', mandatory: true, canRecord: true));
+      await tester.pump();
+      expect(find.textContaining('Обязательная запись'), findsOneWidget);
+      expect(find.byTooltip('Остановить запись'), findsNothing);
+      await manager.toggleRecording();
+      expect(commands, 0);
+      manager.handleRecordingState(CallRecordingState(id, false, canRecord: true));
+      await tester.pump();
       expect(tester.takeException(), isNull);
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await mouse.addPointer(location: const Offset(4, 4));
@@ -185,7 +211,7 @@ void main() {
       ).whereType<String>().toSet();
       expect(tooltips, containsAll([
         'Выключить микрофон', 'Выключить камеру', 'Переключить камеру',
-        'Записать звук разговора', 'Завершить вызов',
+        'Записать звонок', 'Завершить вызов',
       ]));
       for (final label in tooltips) {
         await mouse.moveTo(tester.getCenter(find.byTooltip(label).first));
@@ -197,6 +223,15 @@ void main() {
         await tester.pump(const Duration(milliseconds: 400));
       }
       await mouse.removePointer();
+      await tester.tap(find.byTooltip('Записать звонок'));
+      await tester.pump();
+      expect(commands, 1);
+      expect(manager.recorderSessionId, 'manual');
+      expect(find.byTooltip('Остановить запись'), findsOneWidget);
+      manager.handleRecordingState(CallRecordingState(id, false));
+      await tester.pump();
+      expect(find.byTooltip('Записать звонок'), findsNothing);
+      expect(manager.isRecorded, isFalse);
       await tester.tap(find.byTooltip('Выключить микрофон'));
       await tester.pump();
       expect(manager.isMuted, isTrue);
@@ -211,7 +246,11 @@ void main() {
       expect(manager.displayMode, CallDisplayMode.pip);
       await tester.tap(find.text('Background action'));
       expect(backgroundTaps, 1);
+      manager.handleRecordingState(CallRecordingState(id, false, canRecord: true));
+      expect(manager.showRecordingButton, isTrue);
       manager.endCall(notifyPeer: false);
+      expect(manager.showRecordingButton, isFalse);
+      expect(manager.mandatoryRecording, isFalse);
       await tester.pump();
       await tester.tap(find.text('Background action'));
       expect(backgroundTaps, 2);

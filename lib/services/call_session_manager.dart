@@ -32,12 +32,29 @@ enum CallDisplayMode {
 
 enum RecordingAudio { off, connecting, unconfirmed, sending, retrying, unavailable }
 
-int? recordingBytesSent(Iterable<StatsReport> reports) {
+// A first direct offer with a UDP route need not wait for a slow STUN
+// server. Preserve the complete candidate window for TURN and retries.
+bool canOfferRecorderEarly(
+    List<Map<String, dynamic>> servers, String sdp, int retries) {
+  if (retries != 0) return false;
+  for (final server in servers) {
+    final urls = server['urls'] ?? server['url'];
+    for (final url in urls is List ? urls : [urls]) {
+      final value = url.toString().trim().toLowerCase();
+      if (value.startsWith('turn:') || value.startsWith('turns:')) return false;
+    }
+  }
+  return RegExp(r'^a=candidate:\S+ 1 udp .+ typ (host|srflx)\b',
+          multiLine: true, caseSensitive: false)
+      .hasMatch(sdp);
+}
+
+int? recordingBytesSent(Iterable<StatsReport> reports, {String kind = 'audio'}) {
   int? total;
   for (final report in reports) {
     final values = report.values;
     if (report.type != 'outbound-rtp' ||
-        (values['kind'] ?? values['mediaType']) != 'audio') {
+        (values['kind'] ?? values['mediaType']) != kind) {
       continue;
     }
     final bytes = int.tryParse(values['bytesSent'].toString());
@@ -440,7 +457,13 @@ class CallSessionManager extends ChangeNotifier {
   RecordingIssue? _recordingIssue;
   RecordingIssue? get recordingIssue => _recordingIssue;
   bool _recordingChecked = false;
-  bool get canToggleRecording => !_recordingPending &&
+  bool _mayRecord = false;
+  bool _mandatoryRecording = false;
+  bool _sendingVideo = false;
+  bool get sendingRecordedVideo => _sendingVideo;
+  bool get mandatoryRecording => _mandatoryRecording;
+  bool get showRecordingButton => _mayRecord && !_mandatoryRecording;
+  bool get canToggleRecording => showRecordingButton && !_recordingPending &&
       (isRecorded || _recordingIssue != RecordingIssue.incompatible);
 
   bool get isRecorded => _recorderSessionId != null;
@@ -559,6 +582,7 @@ class CallSessionManager extends ChangeNotifier {
           }
           await _localStream!.addTrack(track);
           _cameraVideoTrack = track;
+          await _replaceRecorderVideo(track);
           if (_localRenderer != null && _localRenderer!.textureId != null) {
             _localRenderer!.srcObject = _localStream;
           }
@@ -1613,6 +1637,7 @@ class CallSessionManager extends ChangeNotifier {
         await videoSender.replaceTrack(screenTrack);
         _screenStream = screenStream;
         _isScreenSharing = true;
+        await _replaceRecorderVideo(screenTrack);
         try {
           if (_localRenderer != null && _localRenderer!.textureId != null) {
             _localRenderer!.srcObject = screenStream;
@@ -1656,6 +1681,7 @@ class CallSessionManager extends ChangeNotifier {
       }
     } catch (_) {}
     _isScreenSharing = false;
+    await _replaceRecorderVideo(_cameraVideoTrack);
     notifyListeners();
   }
 
@@ -1686,12 +1712,12 @@ class CallSessionManager extends ChangeNotifier {
         final actual = await read(call);
         if (call != _currentCallId || revision != _recordingRevision) return;
         _recordingChecked = true;
-        if (actual.enabled) {
+        if (actual.enabled || !actual.canRecord || actual.mandatory) {
           handleRecordingState(actual, reconciled: true);
           return;
         }
       }
-      final result = await toggle(call, record: start, isVideo: false);
+      final result = await toggle(call, record: start, isVideo: _isVideo || _isScreenSharing);
       if (call != _currentCallId || revision != _recordingRevision) return;
       if (result.callId != call || result.enabled != start) {
         throw const FormatException('Unexpected recording state');
@@ -1747,8 +1773,12 @@ class CallSessionManager extends ChangeNotifier {
       return;
     }
     _recordingRevision++;
+    _mayRecord = state.canRecord;
+    _mandatoryRecording = state.mandatory;
     final next = state.enabled ? interval : null;
-    if (!reconciled || next != _recorderSessionId) _recordingFailed = false;
+    if (state.failed || !reconciled || next != _recorderSessionId || state.mandatory) {
+      _recordingFailed = state.failed;
+    }
     if (next != _recorderSessionId) {
       _disconnectRecorder();
       _recordingRetries = 0;
@@ -1790,6 +1820,22 @@ class CallSessionManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _replaceRecorderVideo(MediaStreamTrack? track) async {
+    final pc = _recorderPeerConnection;
+    if (pc == null) return;
+    try {
+      for (final sender in await pc.getSenders()) {
+        if (pc != _recorderPeerConnection) return;
+        if (sender.track?.kind == 'video') {
+          await sender.replaceTrack(track);
+          return;
+        }
+      }
+    } catch (_) {
+      if (pc == _recorderPeerConnection) _retryRecording();
+    }
+  }
+
   Future<void> _startRecordingPeer() async {
     final id = _recorderSessionId;
     final send = onSendRecordOffer;
@@ -1821,13 +1867,16 @@ class CallSessionManager extends ChangeNotifier {
       }
       _recorderPeerConnection = pc;
       var lastBytes = 0;
+      var lastVideo = 0;
       var idle = 0;
       var generation = 0;
       Future<void> checkAudio(int current) async {
         int? sent;
+        int? videoBytes;
         try {
           final reports = await pc.getStats().timeout(const Duration(seconds: 3));
           sent = recordingBytesSent(reports);
+          videoBytes = recordingBytesSent(reports, kind: 'video');
         } catch (_) {
           // Native builds can lack outbound RTP statistics.
         }
@@ -1846,7 +1895,11 @@ class CallSessionManager extends ChangeNotifier {
           }
         }
         if (sent != null) lastBytes = sent;
-        if (_recordingAudio != next) {
+        final withVideo = videoBytes != null && videoBytes > lastVideo &&
+            (_isScreenSharing || (_isVideo && !_isCameraOff));
+        if (videoBytes != null) lastVideo = videoBytes;
+        if (_recordingAudio != next || _sendingVideo != withVideo) {
+          _sendingVideo = withVideo;
           _recordingAudio = next;
           notifyListeners();
         }
@@ -1879,6 +1932,11 @@ class CallSessionManager extends ChangeNotifier {
         await pc.addTrack(track, stream);
         if (!active()) return;
       }
+      final source = _isScreenSharing ? _screenStream : stream;
+      if (source != null && source.getVideoTracks().isNotEmpty) {
+        await pc.addTrack(source.getVideoTracks().first, source);
+        if (!active()) return;
+      }
       final offer = await pc.createOffer();
       if (!active()) return;
       final gathered = Completer<void>();
@@ -1892,7 +1950,15 @@ class CallSessionManager extends ChangeNotifier {
       await pc.setLocalDescription(RTCSessionDescription(sdp, offer.type));
       if (!active()) return;
       if (pc.iceGatheringState != RTCIceGatheringState.RTCIceGatheringStateComplete) {
-        await gathered.future.timeout(const Duration(seconds: 2), onTimeout: () {});
+        await gathered.future.timeout(const Duration(milliseconds: 350), onTimeout: () {});
+        if (!active()) return;
+        if (!gathered.isCompleted) {
+          final partial = await pc.getLocalDescription();
+          if (!active()) return;
+          if (!canOfferRecorderEarly(servers, partial?.sdp ?? '', _recordingRetries)) {
+            await gathered.future.timeout(const Duration(milliseconds: 1650), onTimeout: () {});
+          }
+        }
       }
       if (!active()) return;
       final local = await pc.getLocalDescription();
@@ -1908,6 +1974,7 @@ class CallSessionManager extends ChangeNotifier {
   }
 
   void _disconnectRecorder() {
+    _sendingVideo = false;
     _peerRevision++;
     _recordingTimer?.cancel();
     _recordingTimer = null;
@@ -1928,6 +1995,8 @@ class CallSessionManager extends ChangeNotifier {
   }
 
   void _resetRecording() {
+    _mayRecord = false;
+    _mandatoryRecording = false;
     _recordingRevision++;
     _disconnectRecorder();
     _recorderSessionId = null;

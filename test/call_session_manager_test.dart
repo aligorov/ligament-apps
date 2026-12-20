@@ -310,7 +310,8 @@ void main() {
       expect(manager.recorderSessionId, isNull);
 
       // 1. handleRecordingState updates isRecorded and recorderSessionId
-      manager.handleRecordingState(CallRecordingState(manager.currentCallId, true, 'sess-rec-123'));
+      manager.handleRecordingState(CallRecordingState(manager.currentCallId, true,
+          intervalId: 'sess-rec-123', canRecord: true));
       expect(manager.isRecorded, isTrue);
       expect(manager.recorderSessionId, 'sess-rec-123');
       expect(manager.recordingAudio, RecordingAudio.connecting);
@@ -345,7 +346,7 @@ void main() {
         ChatService.instance.onWebSocketEvent({
           'type': 'call.recording',
           'payload': {
-            'call_id': call, 'is_recorded': start,
+            'call_id': call, 'is_recorded': start, 'can_record': true,
             if (interval != null) 'recorder_session_id': interval,
           },
         });

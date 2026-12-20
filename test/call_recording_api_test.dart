@@ -3,10 +3,55 @@ import 'dart:io';
 import 'package:flutter_webrtc/flutter_webrtc.dart' show StatsReport;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ligament_authenticator/api/client.dart';
+import 'package:ligament_authenticator/models/call_recording.dart';
 import 'package:ligament_authenticator/services/call_session_manager.dart';
 
 void main() {
-  test('only outgoing audio bytes confirm recording transport', () {
+  test('early recording needs direct UDP and keeps TURN and retry windows', () {
+    const host = 'v=0\r\na=candidate:414 1 UDP 100 192.0.2.1 30600 typ host\r\n';
+    const stun = [
+      {'urls': 'stun:stun.example.test'}
+    ];
+    expect(canOfferRecorderEarly(stun, host, 0), isTrue);
+    expect(canOfferRecorderEarly(stun, host.replaceAll('host', 'srflx'), 0),
+        isTrue);
+    expect(canOfferRecorderEarly(stun, host, 1), isFalse);
+    expect(canOfferRecorderEarly(stun, '', 0), isFalse);
+    expect(canOfferRecorderEarly(stun, host.replaceAll('UDP', 'TCP'), 0),
+        isFalse);
+    for (final turn in [
+      {'urls': 'turns:relay.example.test:443'},
+      {'url': 'turn:relay.example.test'},
+      {
+        'urls': ['stun:stun.example.test', 'TURN:relay.example.test']
+      }
+    ]) {
+      expect(canOfferRecorderEarly([...stun, turn], host, 0), isFalse);
+    }
+  });
+  test(
+      'manual controls require an explicit grant and never override mandatory recording',
+      () {
+    const base = {'call_id': 'id', 'is_recorded': false};
+    expect(CallRecordingState.fromJson(base).canRecord, isFalse);
+    expect(
+        CallRecordingState.fromJson({...base, 'can_record': 'true'}).canRecord,
+        isFalse);
+    expect(CallRecordingState.fromJson({...base, 'can_record': true}).canRecord,
+        isTrue);
+    final state = CallRecordingState.fromJson({
+      ...base,
+      'can_record': true,
+      'mandatory': true,
+      'recording_failed': true,
+    });
+    expect(state.canRecord, isFalse);
+    expect(state.mandatory, isTrue);
+    expect(state.failed, isTrue);
+    expect(() => CallRecordingState.fromJson({...base, 'is_recorded': true}),
+        throwsFormatException);
+  });
+  test('outgoing bytes are counted separately for video and audio', () {
     final unrelated = [
       StatsReport(
           'in', 'inbound-rtp', 1, {'kind': 'audio', 'bytesReceived': 100}),
@@ -14,6 +59,7 @@ void main() {
       StatsReport('absent', 'outbound-rtp', 1, {'kind': 'audio'}),
     ];
     expect(recordingBytesSent(unrelated), isNull);
+    expect(recordingBytesSent(unrelated, kind: 'video'), 42);
     expect(
         recordingBytesSent([
           ...unrelated,

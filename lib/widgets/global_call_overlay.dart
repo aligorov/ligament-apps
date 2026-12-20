@@ -82,7 +82,7 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
 
   String get _recordingLabel {
     if (_call.recordingPending) {
-      return _call.isRecorded ? 'Останавливаем аудиозапись…' : 'Запрашиваем аудиозапись…';
+      return _call.isRecorded ? 'Останавливаем запись…' : 'Запрашиваем запись…';
     }
     final issue = _call.recordingIssue;
     if (issue != null && !(_call.recordingFailed && _call.isRecorded)) {
@@ -91,17 +91,21 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
     if (_call.recordingFailed) {
       return _call.isRecorded
           ? 'Не удалось подтвердить остановку. Запись может продолжаться.'
-          : 'Не удалось запустить аудиозапись';
+          : _call.mandatoryRecording
+              ? 'Не удалось запустить обязательную запись'
+              : 'Не удалось запустить запись';
     }
+    final label = _call.mandatoryRecording ? 'Обязательная запись' : 'Запись звонка';
     return switch (_call.recordingAudio) {
       RecordingAudio.off => '',
-      RecordingAudio.connecting => 'Запись звонка · подключение…',
+      RecordingAudio.connecting => '$label · подключение…',
       RecordingAudio.sending || RecordingAudio.unconfirmed when _call.isMuted =>
-        'Запись звонка · микрофон выключен',
-      RecordingAudio.unconfirmed => 'Запись звонка · передача звука не подтверждена',
-      RecordingAudio.sending => 'Запись звонка · звук передаётся',
-      RecordingAudio.retrying => 'Запись звонка · восстанавливаем связь…',
-      RecordingAudio.unavailable => 'Запись звонка · ваш звук не передаётся',
+        _call.sendingRecordedVideo ? '$label · видео без звука' : '$label · микрофон выключен',
+      RecordingAudio.unconfirmed => '$label · передача звука не подтверждена',
+      RecordingAudio.sending => _call.sendingRecordedVideo
+          ? '$label · видео и звук передаются' : '$label · звук передаётся',
+      RecordingAudio.retrying => '$label · восстанавливаем связь…',
+      RecordingAudio.unavailable => '$label · ваш звук не передаётся',
     };
   }
 
@@ -505,18 +509,20 @@ class _GlobalCallOverlayWidgetState extends State<GlobalCallOverlayWidget>
                               ),
                               const SizedBox(width: 12),
                             ],
-                            IconButton.filledTonal(
-                              style: _call.isRecorded
-                                  ? IconButton.styleFrom(
-                                      backgroundColor: theme.colorScheme.errorContainer,
-                                      foregroundColor: theme.colorScheme.onErrorContainer,
-                                    )
-                                  : null,
-                              icon: Icon(_call.isRecorded ? Icons.stop_circle : Icons.fiber_manual_record),
-                              tooltip: _call.isRecorded ? 'Остановить аудиозапись' : 'Записать звук разговора',
-                              onPressed: _call.canToggleRecording ? _call.toggleRecording : null,
-                            ),
-                            const SizedBox(width: 12),
+                            if (_call.showRecordingButton) ...[
+                              IconButton.filledTonal(
+                                style: _call.isRecorded
+                                    ? IconButton.styleFrom(
+                                        backgroundColor: theme.colorScheme.errorContainer,
+                                        foregroundColor: theme.colorScheme.onErrorContainer,
+                                      )
+                                    : null,
+                                icon: Icon(_call.isRecorded ? Icons.stop_circle : Icons.fiber_manual_record),
+                                tooltip: _call.isRecorded ? 'Остановить запись' : 'Записать звонок',
+                                onPressed: _call.canToggleRecording ? _call.toggleRecording : null,
+                              ),
+                              const SizedBox(width: 12),
+                            ],
                           ],
                           Material(
                             color: theme.colorScheme.error,
