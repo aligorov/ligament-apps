@@ -39,14 +39,69 @@ func TestConsoleSessionIdentityRequiresActiveSameLogon(t *testing.T) {
 	}
 }
 
+func TestConsoleLockCancelsOnlyTheCurrentCapture(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	current := &activeRDSSession{coreSessionID: "current", cancel: cancel}
+	declined := &activeRDSSession{stopReason: "recording_declined"}
+	s := RDSSupervisor{sessions: map[uint32]*activeRDSSession{8: current, 9: declined}}
+	s.HandleSessionLock(9)
+	s.HandleSessionLock(10)
+	if ctx.Err() != nil || declined.stopReason != "recording_declined" || s.sessions[9] != declined {
+		t.Fatal("lock changed another session or cleared a refusal")
+	}
+	s.HandleSessionLock(8)
+	if ctx.Err() == nil || current.stopReason != "session_locked" {
+		t.Fatal("lock left the capture running")
+	}
+}
+
+func TestRDPResumeRequiresActiveLogonAndNewApproval(t *testing.T) {
+	rdp := WTSSession{SessionID: 8, Username: "alice", Domain: "CORP", LogonTime: time.Now(), IsRDP: true, IsActive: true, ProtocolType: WTSProtocolRDP}
+	if recordingSessionState(rdp, rdp) != "" {
+		t.Fatal("active RDP logon rejected")
+	}
+	locked := rdp
+	locked.IsLocked = true
+	if recordingSessionState(rdp, locked) != "session_locked" {
+		t.Fatal("locked RDP desktop accepted")
+	}
+	for _, cause := range []string{"user_stopped", "recording_declined", "recording_revoked", "indicator_unavailable", "capture_unavailable"} {
+		t.Run(cause, func(t *testing.T) {
+			requests := 0
+			s := RDSSupervisor{sessions: make(map[uint32]*activeRDSSession), sendToCore: func(raw any) error {
+				if raw.(map[string]any)["type"] == "rdp_session_start" {
+					requests++
+				}
+				return nil
+			}}
+			s.sessions[8] = &activeRDSSession{wtsSession: rdp, stopReason: cause}
+			s.SyncActiveSessions([]WTSSession{rdp})
+			s.SyncActiveSessions([]WTSSession{locked})
+			if requests != 0 {
+				t.Fatal("repeated prompt before unlock")
+			}
+			s.SyncActiveSessions([]WTSSession{rdp})
+			want := 0
+			if cause == "indicator_unavailable" || cause == "capture_unavailable" {
+				want = 1
+			}
+			if requests != want || s.sessions[8] != nil && s.sessions[8].coreSessionID != "" {
+				t.Fatal("unexpected RDP state after unlock", requests)
+			}
+		})
+	}
+}
+
 func TestConsoleStartRejectsInvalidOrStalePolicies(t *testing.T) {
 	supervisor, err := NewRDSSupervisor(t.TempDir(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := RDSSessionStartPolicy{WTSSessionID: 7, SessionID: "11111111-1111-4111-8111-111111111111", Username: "alice", CaptureKind: "console",
-		Record: true, RecorderURL: "https://core.test/api/v1/link/sessions/test/recorder/batch", IngestToken: "test", Epoch: 1, ExpiresAt: time.Now().Add(time.Minute)}
+		Record: true, RecorderURL: "https://core.test/api/v1/link/sessions/test/recorder/batch", IngestToken: "test", Epoch: 1, LogonTime: time.Now().Add(-time.Hour), ExpiresAt: time.Now().Add(time.Minute)}
 	for _, change := range []func(*RDSSessionStartPolicy){
+		func(p *RDSSessionStartPolicy) { p.LogonTime = time.Time{} },
 		func(p *RDSSessionStartPolicy) { p.ExpiresAt = time.Now().Add(-time.Second) },
 		func(p *RDSSessionStartPolicy) { p.ExpiresAt = time.Time{} },
 		func(p *RDSSessionStartPolicy) { p.ExpiresAt = time.Now().Add(2 * time.Hour) },

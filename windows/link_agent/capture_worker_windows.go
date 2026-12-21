@@ -13,7 +13,6 @@ import (
 	"image"
 	"image/jpeg"
 	"runtime"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -74,8 +73,32 @@ type bitmapInfo struct {
 	}
 }
 
-// RunCaptureWorker runs the headless screen capture loop inside a user RDP/WTS session.
+func currentRecordingSession(expected WTSSession) string {
+	sessions, err := EnumerateAllWTSSessions()
+	if err != nil {
+		return "capture_unavailable"
+	}
+	for _, current := range sessions {
+		if current.SessionID == expected.SessionID {
+			return recordingSessionState(expected, current)
+		}
+	}
+	return "session_inactive"
+}
+
+// RunCaptureWorker requires the visible in-session stop control for both
+// console and RDP. It never switches to a different or protected desktop.
 func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, targetFPS float64, quality int, options ...CaptureWorkerOptions) error {
+	if len(options) != 1 || !options[0].ShowIndicator || options[0].LogonTime.IsZero() {
+		return errors.New("recording requires a visible indicator and a verified logon")
+	}
+	opt := options[0]
+	expected := WTSSession{SessionID: sessionID, Username: opt.Username, Domain: opt.Domain, LogonTime: opt.LogonTime, IsRDP: opt.RDP}
+	if !opt.RDP {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, opt.ExpiresAt)
+		defer cancel()
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -131,26 +154,28 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 		_, _, _ = procSetNamedPipeHandleState.Call(uintptr(pipeHandle), uintptr(unsafe.Pointer(&mode)), 0, 0)
 	}
 
-	if len(options) > 0 && options[0].ShowIndicator {
-		workerCtx, cancel := context.WithDeadline(ctx, options[0].ExpiresAt)
-		defer cancel()
-		var userStopped atomic.Bool
-		stopIndicator, err := showRecordingIndicator(workerCtx, options[0], func() {
-			userStopped.Store(true)
-			cancel()
-		})
-		if err != nil {
-			_ = writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: "indicator_unavailable", OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
-			return err
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopped := make(chan string, 1)
+	var reason string
+	defer func() {
+		select {
+		case reason = <-stopped:
+		default:
 		}
-		defer stopIndicator()
-		defer func() {
-			if userStopped.Load() {
-				_ = writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: "user_stopped", OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
-			}
-		}()
-		ctx = workerCtx
+		if reason != "" {
+			_ = writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: reason, OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
+		}
+	}()
+	stopIndicator, err := showRecordingIndicator(ctx, opt, func(cause string) {
+		stopped <- cause
+		cancel()
+	})
+	if err != nil {
+		reason = "indicator_unavailable"
+		return err
 	}
+	defer stopIndicator()
 
 	var prevHash [sha256.Size]byte
 	var missing bool
@@ -163,59 +188,33 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 	}
 	var seq int64
 	lastHeartbeat := time.Now()
+	var lastSample time.Time
 
 	frameInterval := time.Duration(float64(time.Second) / targetFPS)
 	ticker := time.NewTicker(frameInterval)
 	defer ticker.Stop()
 
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-
-		// Adjust capture rate if user is idle
-		idleSeconds := queryUserIdleSeconds()
-		if idleSeconds > 10.0 {
-			// Idle mode: capture only 1 frame every 10 seconds
+		// Take the first sample as soon as the indicator is visible, including
+		// in the low-bandwidth profile where a tick takes over three seconds.
+		if !lastSample.IsZero() {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(time.Duration(10.0-1.0/targetFPS) * time.Second):
+			case <-ticker.C:
 			}
 		}
 
-		if len(options) > 0 && options[0].ShowIndicator {
-			expected := WTSSession{SessionID: sessionID, Username: options[0].Username, Domain: options[0].Domain, LogonTime: options[0].LogonTime}
-			sessions, err := EnumerateAllWTSSessions()
-			valid := false
-			if err == nil {
-				for _, session := range sessions {
-					if consoleSessionMatches(expected, session) {
-						valid = true
-						break
-					}
-				}
-			}
-			if !valid {
-				_ = writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: "session_inactive", OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
-				return errors.New("console recording: active user changed")
-			}
+		if reason = currentRecordingSession(expected); reason != "" {
+			return errors.New("recording session no longer available")
 		}
-
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-
-		// Stay on the authorized user's desktop. Never switch to Winlogon.
-		if locked, _ := queryWTSSessionLockAndLogon(sessionID); locked {
-			if err := markGap(); err != nil {
-				return err
-			}
+		if idleSamplePending(queryUserIdleSeconds(), lastSample, time.Now()) {
 			continue
 		}
-
+		lastSample = time.Now()
 		img, w, h, err := captureScreenGDI()
 		if err != nil {
 			if err := markGap(); err != nil {
@@ -243,6 +242,17 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 			continue
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Discard an in-flight frame if the user locked or left while encoding.
+		if locked, login := queryWTSSessionLockAndLogon(sessionID); locked || !login.Equal(expected.LogonTime) {
+			reason = "session_changed"
+			if locked && login.Equal(expected.LogonTime) {
+				reason = "session_locked"
+			}
+			return errors.New("recording desktop changed during capture")
+		}
 		seq++
 		msg := WorkerFrameMessage{
 			Type:          WorkerMsgFrame,
@@ -254,6 +264,9 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 			CapturedAt:    time.Now().UTC().Format(time.RFC3339Nano),
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := writeWorkerMessage(pipeHandle, msg); err != nil {
 			return fmt.Errorf("worker: pipe write failed: %w", err)
 		}
@@ -275,7 +288,8 @@ func queryUserIdleSeconds() float64 {
 		return 0
 	}
 	tick, _, _ := procGetTickCount64.Call()
-	diff := uint64(tick) - uint64(info.dwTime)
+	// LASTINPUTINFO uses the low 32 bits of the system tick counter.
+	diff := uint32(tick) - info.dwTime
 	return float64(diff) / 1000.0
 }
 

@@ -122,6 +122,8 @@ func runCaptureWorkerCLI() {
 	for _, arg := range os.Args[2:] {
 		if arg == "--recording-indicator" {
 			recordingOptions.ShowIndicator = true
+		} else if arg == "--rdp-recording" {
+			recordingOptions.RDP = true
 		} else if strings.HasPrefix(arg, "--expires-at=") {
 			recordingOptions.ExpiresAt, _ = time.Parse(time.RFC3339, strings.TrimPrefix(arg, "--expires-at="))
 		} else if strings.HasPrefix(arg, "--requester-base64=") {
@@ -384,6 +386,8 @@ func (*agentService) Execute(_ []string, requests <-chan svc.ChangeRequest, stat
 								}
 							}
 						}(notification.SessionID)
+					case linkagent.WTSSessionLock:
+						rdsSupervisor.HandleSessionLock(notification.SessionID)
 					case linkagent.WTSSessionLogoff, linkagent.WTSRemoteDisconnect:
 						rdsSupervisor.HandleSessionLogoff(notification.SessionID, changeName)
 					}

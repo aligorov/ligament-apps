@@ -6,14 +6,21 @@ import (
 	"time"
 )
 
-// CaptureWorkerOptions enables the visible controls required for manual console recording.
+// CaptureWorkerOptions binds the visible stop control to an authorized logon.
 type CaptureWorkerOptions struct {
 	ShowIndicator bool
+	RDP           bool
 	RequesterName string
 	ExpiresAt     time.Time
 	Username      string
 	Domain        string
 	LogonTime     time.Time
+}
+
+// An idle desktop still needs an initial frame. Poll for resumed input at the
+// usual rate so a change isn't lost behind a ten-second sleep.
+func idleSamplePending(idleSeconds float64, lastSample, now time.Time) bool {
+	return idleSeconds > 10 && !lastSample.IsZero() && now.Sub(lastSample) < 10*time.Second
 }
 
 // IPC message types sent by CaptureWorker over the Named Pipe to Session 0 Supervisor

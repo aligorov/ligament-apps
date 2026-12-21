@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -25,28 +24,14 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	defer cancel()
 	reason := "capture_unavailable"
 
-	// Bind capture to the current authorized desktop. Console recording uses
-	// the administrator's enabled policy and the visible in-session indicator.
-	currentUser := func() bool {
-		if active.captureKind == "console" {
-			all, err := EnumerateAllWTSSessions()
-			if err != nil || ctx.Err() != nil {
-				return false
-			}
-			for _, session := range all {
-				if consoleSessionMatches(active.wtsSession, session) {
-					return true
-				}
-			}
-			return false
-		}
-		return ctx.Err() == nil && wtsSessionID != 0 && active.wtsSession.Username != "" &&
-			queryWTSProtocolType(wtsSessionID) == WTSProtocolRDP &&
-			strings.EqualFold(queryWTSString(wtsSessionID, wtsInfoUserName), active.wtsSession.Username) &&
-			strings.EqualFold(queryWTSString(wtsSessionID, wtsInfoDomainName), active.wtsSession.Domain)
+	// Bind RDP confirmation and the visible indicator to the same logon.
+	expected := active.wtsSession
+	if active.captureKind != "console" {
+		expected.IsRDP = true
+		_, expected.LogonTime = queryWTSSessionLockAndLogon(wtsSessionID)
 	}
-	if !currentUser() {
-		return reason
+	if state := currentRecordingSession(expected); state != "" {
+		return state
 	}
 	// RDP keeps its existing per-session confirmation. Console recording
 	// starts from Core's switch and still cannot capture before its indicator.
@@ -83,7 +68,10 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 			return "service_shutdown"
 		case response = <-answer:
 		}
-		if response.ok == 0 || !currentUser() {
+		if state := currentRecordingSession(expected); state != "" {
+			return state
+		}
+		if response.ok == 0 {
 			return reason
 		}
 		if response.reply != idYes {
@@ -140,12 +128,14 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 
 	cmdLine := fmt.Sprintf("\"%s\" --capture-worker --pipe=%s --session-id=%d --fps=%.2f --quality=%d",
 		exePath, pipeName, wtsSessionID, fps, quality)
-	if active.captureKind == "console" {
-		cmdLine += " --recording-indicator --expires-at=" + active.expiresAt.UTC().Format(time.RFC3339) +
-			" --requester-base64=" + base64.RawURLEncoding.EncodeToString([]byte(active.requesterName)) +
-			" --username-base64=" + base64.RawURLEncoding.EncodeToString([]byte(active.wtsSession.Username)) +
-			" --domain-base64=" + base64.RawURLEncoding.EncodeToString([]byte(active.wtsSession.Domain)) +
-			" --logon-time=" + active.wtsSession.LogonTime.UTC().Format(time.RFC3339Nano)
+	cmdLine += " --recording-indicator --username-base64=" + base64.RawURLEncoding.EncodeToString([]byte(expected.Username)) +
+		" --domain-base64=" + base64.RawURLEncoding.EncodeToString([]byte(expected.Domain)) +
+		" --logon-time=" + expected.LogonTime.UTC().Format(time.RFC3339Nano)
+	if expected.IsRDP {
+		cmdLine += " --rdp-recording"
+	} else {
+		cmdLine += " --expires-at=" + active.expiresAt.UTC().Format(time.RFC3339Nano) +
+			" --requester-base64=" + base64.RawURLEncoding.EncodeToString([]byte(active.requesterName))
 	}
 	cmdLineUTF16, _ := windows.UTF16PtrFromString(cmdLine)
 	dirUTF16, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
@@ -312,10 +302,8 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 				case WorkerMsgEvent:
 					var ev WorkerEventMessage
 					if json.Unmarshal(payload, &ev) == nil {
-						if active.captureKind == "console" && (ev.EventKind == "user_stopped" || ev.EventKind == "indicator_unavailable" || ev.EventKind == "session_inactive") {
-							if ev.EventKind == "indicator_unavailable" {
-								return "capture_unavailable"
-							}
+						switch ev.EventKind {
+						case "user_stopped", "indicator_unavailable", "display_changed", "session_inactive", "session_changed", "session_locked":
 							return ev.EventKind
 						}
 						if ev.EventKind == "capture_unavailable" {

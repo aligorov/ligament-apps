@@ -4,7 +4,18 @@ import (
 	"image"
 	"image/color"
 	"testing"
+	"time"
 )
+
+func TestIdleSamplingNeverDelaysFirstFrameOrResumedInput(t *testing.T) {
+	now := time.Now()
+	if idleSamplePending(30, time.Time{}, now) || idleSamplePending(0, now, now) {
+		t.Fatal("delayed first frame or new user input")
+	}
+	if !idleSamplePending(30, now.Add(-time.Second), now) || idleSamplePending(30, now.Add(-10*time.Second), now) {
+		t.Fatal("unexpected idle sampling cadence")
+	}
+}
 
 func TestDHash64(t *testing.T) {
 	// Create uniform image 100x100

@@ -14,7 +14,41 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func TestRecorderClientIdleScreenRenewsLeaseWithoutCopyingFrames(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch recordingBatch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil ||
+			batch.SessionID != "idle" || batch.Epoch != 2 || batch.LeaseTTLSeconds != 60 ||
+			len(batch.Frames) != 0 || len(batch.Events) != 0 {
+			t.Errorf("invalid idle batch: %+v, %v", batch, err)
+		}
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(BatchACK{SessionID: "idle", Epoch: 2, AckHighWatermarkSeq: 8})
+	}))
+	defer server.Close()
+	client, err := NewRecorderClient(RecorderClientConfig{
+		SessionID: "idle", IngestURL: server.URL + "/batch", Epoch: 2, HighWatermark: 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 4; i++ {
+		client.lastAckAt = time.Now().Add(-21 * time.Second)
+		if err := client.Flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != int32(i) || client.seqCounter.Load() != 8 {
+			t.Fatal("idle heartbeat skipped, duplicated, or consumed a frame sequence")
+		}
+	}
+}
 
 func TestRecorderRevocationStopsCaptureAndDoesNotSpoolNewData(t *testing.T) {
 	for _, code := range []int{401, 403, 410} {

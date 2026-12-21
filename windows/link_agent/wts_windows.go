@@ -152,7 +152,7 @@ func LockConsoleSession(sessionID uint32) error {
 
 func queryWTSSessionLockAndLogon(sessionID uint32) (bool, time.Time) {
 	if procWTSQuerySessionInformation.Find() != nil {
-		return false, time.Time{}
+		return true, time.Time{}
 	}
 	var buffer *byte
 	var bytesReturned uint32
@@ -161,38 +161,10 @@ func queryWTSSessionLockAndLogon(sessionID uint32) (bool, time.Time) {
 		uintptr(unsafe.Pointer(&buffer)), uintptr(unsafe.Pointer(&bytesReturned)),
 	)
 	if result == 0 || buffer == nil {
-		return false, time.Time{}
+		return true, time.Time{}
 	}
 	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(buffer)))
-
-	if bytesReturned < 20 {
-		return false, time.Time{}
-	}
-
-	var sessionFlags int32 = -1
-	idAt4 := *(*uint32)(unsafe.Pointer(uintptr(unsafe.Pointer(buffer)) + 4))
-	idAt8 := *(*uint32)(unsafe.Pointer(uintptr(unsafe.Pointer(buffer)) + 8))
-	var dataOffset uintptr = 0
-	if idAt8 == sessionID {
-		dataOffset = 8
-		sessionFlags = *(*int32)(unsafe.Pointer(uintptr(unsafe.Pointer(buffer)) + 16))
-	} else if idAt4 == sessionID {
-		dataOffset = 4
-		sessionFlags = *(*int32)(unsafe.Pointer(uintptr(unsafe.Pointer(buffer)) + 12))
-	}
-
-	isLocked := (sessionFlags == 0) // WTS_SESSIONSTATE_LOCK = 0
-
-	var logonTime time.Time
-	if dataOffset > 0 && bytesReturned >= uint32(dataOffset+12+144+32) {
-		logonOffset := dataOffset + 12 + 144 + 24
-		rawFT := *(*uint64)(unsafe.Pointer(uintptr(unsafe.Pointer(buffer)) + logonOffset))
-		if rawFT > 116444736000000000 {
-			nsec := (int64(rawFT) - 116444736000000000) * 100
-			logonTime = time.Unix(0, nsec)
-		}
-	}
-	return isLocked, logonTime
+	return decodeSessionInfo(unsafe.Slice(buffer, bytesReturned), sessionID)
 }
 
 // DisconnectWTSSession disconnects an active RDP session.

@@ -46,7 +46,7 @@ const indicatorClass = "LigamentRecordingIndicator"
 
 // A single opaque, topmost 30-DIP circle with contrasting rims. The whole
 // surface stops recording.
-func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, onStop func()) (func(), error) {
+func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, onStop func(string)) (func(), error) {
 	ready := make(chan error, 1)
 	done := make(chan struct{})
 	windowCtx, cancel := context.WithCancel(ctx)
@@ -101,7 +101,14 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 		x, y := uintptr(bounds[2])-size-px(16), uintptr(bounds[1])+px(48)
 		instance, _, _ := module.Call(0)
 		className, _ := windows.UTF16PtrFromString(indicatorClass)
-		var stop sync.Once
+		var stopped sync.Once
+		stop := func(reason string) {
+			stopped.Do(func() {
+				if windowCtx.Err() == nil {
+					onStop(reason)
+				}
+			})
+		}
 		painted := false
 		procedure := syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			switch message {
@@ -121,7 +128,7 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 				endPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 				painted = ok
 				if !ok {
-					stop.Do(onStop)
+					stop("indicator_unavailable")
 				}
 				return 0
 			case 0x0014: // WM_ERASEBKGND
@@ -131,20 +138,24 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 					break
 				}
 				fallthrough
-			case 0x0202, 0x0010, 0x007e: // click, close or display change
-				stop.Do(onStop)
+			case 0x0202, 0x0010: // click or explicit close
+				stop("user_stopped")
+				destroy.Call(hwnd)
+				return 0
+			case 0x007e: // WM_DISPLAYCHANGE can invalidate the indicator's position
+				stop("display_changed")
 				destroy.Call(hwnd)
 				return 0
 			case 0x0005: // WM_SIZE, SIZE_MINIMIZED
 				if wParam == 1 {
-					stop.Do(onStop)
+					stop("indicator_unavailable")
 				}
 			case 0x0018: // WM_SHOWWINDOW
 				if wParam == 0 {
-					stop.Do(onStop)
+					stop("indicator_unavailable")
 				}
 			case 0x0002: // WM_DESTROY
-				stop.Do(onStop)
+				stop("indicator_unavailable")
 				postQuit.Call(0)
 				return 0
 			}
@@ -182,7 +193,7 @@ func showRecordingIndicator(ctx context.Context, options CaptureWorkerOptions, o
 			ready <- errors.New("recording indicator is not visible")
 			return
 		}
-		defer stop.Do(onStop)
+		defer stop("indicator_unavailable")
 		ready <- nil
 		go func() {
 			select {

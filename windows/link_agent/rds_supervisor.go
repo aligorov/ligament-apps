@@ -131,11 +131,11 @@ func (s *RDSSupervisor) completeSession(id uint32, sess *activeRDSSession, reaso
 		sess.stopMu.Unlock()
 		s.mu.Lock()
 		if s.sessions[id] == sess {
-			if sess.captureKind == "console" {
+			if sess.captureKind == "console" || reason == "session_locked" || reason == "display_changed" {
 				delete(s.sessions, id)
 			} else {
-				// Do not ask a declined RDP user again until a real logoff.
-				s.sessions[id] = &activeRDSSession{wtsSession: sess.wtsSession}
+				// Do not repeat RDP consent prompts on every telemetry poll.
+				s.sessions[id] = &activeRDSSession{wtsSession: sess.wtsSession, stopReason: reason}
 			}
 		}
 		s.mu.Unlock()
@@ -157,7 +157,7 @@ func (s *RDSSupervisor) completeSession(id uint32, sess *activeRDSSession, reaso
 }
 
 func (s *RDSSupervisor) HandleSessionLogon(session WTSSession) {
-	if !session.IsRDP || !session.IsActive || session.Username == "" {
+	if !session.IsRDP || !session.IsActive || session.IsLocked || session.Username == "" {
 		return
 	}
 	s.mu.RLock()
@@ -174,11 +174,27 @@ func (s *RDSSupervisor) HandleSessionLogon(session WTSSession) {
 }
 
 func consoleSessionMatches(expected, actual WTSSession) bool {
-	return actual.SessionID == expected.SessionID && actual.SessionID != 0 && actual.IsConsole &&
-		!actual.IsRDP && actual.ProtocolType == WTSProtocolConsole && actual.IsActive &&
-		actual.State == WTSActive && !actual.IsLocked && actual.Username != "" &&
-		strings.EqualFold(actual.Username, expected.Username) && strings.EqualFold(actual.Domain, expected.Domain) &&
-		(expected.LogonTime.IsZero() || (!actual.LogonTime.IsZero() && actual.LogonTime.Equal(expected.LogonTime)))
+	return !expected.IsRDP && recordingSessionState(expected, actual) == ""
+}
+
+func recordingSessionState(expected, actual WTSSession) string {
+	if actual.SessionID == 0 || !actual.IsActive || actual.State != WTSActive {
+		return "session_inactive"
+	}
+	protocol := WTSProtocolConsole
+	if expected.IsRDP {
+		protocol = WTSProtocolRDP
+	}
+	if actual.SessionID != expected.SessionID || actual.IsRDP != expected.IsRDP ||
+		actual.IsConsole == actual.IsRDP || actual.ProtocolType != protocol ||
+		actual.Username == "" || !strings.EqualFold(actual.Username, expected.Username) ||
+		!strings.EqualFold(actual.Domain, expected.Domain) || expected.LogonTime.IsZero() || !actual.LogonTime.Equal(expected.LogonTime) {
+		return "session_changed"
+	}
+	if actual.IsLocked {
+		return "session_locked"
+	}
+	return ""
 }
 
 func (s *RDSSupervisor) SyncActiveSessions(sessions []WTSSession) {
@@ -189,21 +205,49 @@ func (s *RDSSupervisor) SyncActiveSessions(sessions []WTSSession) {
 			s.HandleSessionLogon(sess)
 		}
 	}
-	s.mu.RLock()
-	var stops []uint32
+	s.mu.Lock()
+	var stops []*activeRDSSession
 	for id, active := range s.sessions {
 		actual, exists := byID[id]
 		live := exists && actual.IsRDP && actual.State == WTSActive && actual.Username != ""
 		if active.captureKind == "console" {
 			live = exists && consoleSessionMatches(active.wtsSession, actual) && time.Now().Before(active.expiresAt)
+		} else if live && actual.IsLocked {
+			// A lock may clear a failed RDP attempt, never an explicit refusal.
+			live = active.coreSessionID == "" && active.stopReason != "capture_unavailable" && active.stopReason != "indicator_unavailable"
 		}
 		if !live {
-			stops = append(stops, id)
+			delete(s.sessions, id)
+			stops = append(stops, active)
 		}
 	}
+	s.mu.Unlock()
+	for _, active := range stops {
+		id := active.wtsSession.SessionID
+		if active.coreSessionID == "" {
+			continue
+		}
+		reason := "session_inactive"
+		if active.captureKind == "console" {
+			reason = recordingSessionState(active.wtsSession, byID[id])
+			if reason == "" {
+				reason = "duration_elapsed"
+			}
+		} else if byID[id].IsLocked {
+			reason = "session_locked"
+		}
+		s.completeSession(id, active, reason)
+	}
+}
+
+// Cancel immediately on lock, even between samples. The capture loop
+// finalizes its own segment. Keep any previous RDP refusal in place.
+func (s *RDSSupervisor) HandleSessionLock(sessionID uint32) {
+	s.mu.RLock()
+	active := s.sessions[sessionID]
 	s.mu.RUnlock()
-	for _, id := range stops {
-		s.HandleSessionLogoff(id, "session_inactive")
+	if active != nil && active.coreSessionID != "" {
+		active.stop("session_locked")
 	}
 }
 
@@ -251,7 +295,7 @@ func (s *RDSSupervisor) ApplySessionPolicy(ctx context.Context, policy RDSSessio
 	expected := WTSSession{SessionID: policy.WTSSessionID, Username: policy.Username, Domain: policy.Domain, LogonTime: policy.LogonTime}
 	if policy.CaptureKind == "console" {
 		if !validUUID(policy.SessionID) || policy.WTSSessionID == 0 || strings.TrimSpace(policy.Username) == "" ||
-			policy.Epoch < 1 || policy.HighWatermark < 0 || policy.ExpiresAt.IsZero() ||
+			policy.Epoch < 1 || policy.HighWatermark < 0 || policy.LogonTime.IsZero() || policy.ExpiresAt.IsZero() ||
 			len(policy.Username) > 256 || len(policy.Domain) > 256 || len(policy.RequesterName) > 512 ||
 			strings.ContainsRune(policy.Username+policy.Domain+policy.RequesterName, 0) ||
 			!time.Now().Before(policy.ExpiresAt) || time.Until(policy.ExpiresAt) > time.Hour+time.Minute {

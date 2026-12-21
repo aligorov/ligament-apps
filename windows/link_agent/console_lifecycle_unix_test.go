@@ -57,13 +57,24 @@ func TestExplicitConsoleLifecycleAndDeadline(t *testing.T) {
 	supervisor.SyncActiveSessions([]WTSSession{locked})
 	select {
 	case event := <-ended:
-		if event["type"] != "console_recording_end" {
+		if event["type"] != "console_recording_end" || event["reason"] != "session_locked" {
 			t.Fatal(event)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("locked console did not stop")
 	}
 	policy.SessionID = other.SessionID
+	enumerateAllWTSSessions = func() ([]WTSSession, error) { return []WTSSession{locked}, nil }
+	if err := supervisor.ApplySessionPolicy(t.Context(), policy); err != errConsoleSessionChanged {
+		t.Fatal("new capture admitted while locked", err)
+	}
+	otherLogin := user
+	otherLogin.LogonTime = user.LogonTime.Add(time.Minute)
+	enumerateAllWTSSessions = func() ([]WTSSession, error) { return []WTSSession{otherLogin}, nil }
+	if err := supervisor.ApplySessionPolicy(t.Context(), policy); err != errConsoleSessionChanged {
+		t.Fatal("resumed after the WTS id was reused", err)
+	}
+	enumerateAllWTSSessions = func() ([]WTSSession, error) { return []WTSSession{user}, nil }
 	policy.ExpiresAt = time.Now().Add(80 * time.Millisecond)
 	if err := supervisor.ApplySessionPolicy(t.Context(), policy); err != nil {
 		t.Fatal(err)

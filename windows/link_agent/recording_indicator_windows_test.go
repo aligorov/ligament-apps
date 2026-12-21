@@ -22,15 +22,19 @@ func TestRecordingIndicatorVisibleCircleAndStop(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		message, param uintptr
+		reason         string
 	}{
-		{"click", 0x0202, 0}, {"keyboard", 0x0100, 0x20}, {"close", 0x0010, 0}, {"hidden", 0x0018, 0},
+		{"click", 0x0202, 0, "user_stopped"}, {"keyboard", 0x0100, 0x20, "user_stopped"},
+		{"close", 0x0010, 0, "user_stopped"}, {"hidden", 0x0018, 0, "indicator_unavailable"},
+		{"minimized", 0x0005, 1, "indicator_unavailable"}, {"display", 0x007e, 0, "display_changed"},
+		{"shutdown", 0, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stopped := make(chan struct{})
+			stopped := make(chan string, 1)
 			var n atomic.Int32
-			closeWindow, err := showRecordingIndicator(t.Context(), CaptureWorkerOptions{RequesterName: "Тест", ExpiresAt: time.Now().Add(time.Minute)}, func() {
+			closeWindow, err := showRecordingIndicator(t.Context(), CaptureWorkerOptions{RequesterName: "Тест", ExpiresAt: time.Now().Add(time.Minute)}, func(reason string) {
 				if n.Add(1) == 1 {
-					close(stopped)
+					stopped <- reason
 				}
 			})
 			if err != nil {
@@ -66,9 +70,19 @@ func TestRecordingIndicatorVisibleCircleAndStop(t *testing.T) {
 			if inside == 0 || corner != 0 {
 				t.Error("indicator is not round")
 			}
+			if tc.message == 0 {
+				closeWindow()
+				if n.Load() != 0 {
+					t.Fatal("automatic shutdown reported as a manual stop")
+				}
+				return
+			}
 			user32.NewProc("PostMessageW").Call(hwnd, tc.message, tc.param, 0)
 			select {
-			case <-stopped:
+			case reason := <-stopped:
+				if reason != tc.reason {
+					t.Fatalf("stop reason = %s, want %s", reason, tc.reason)
+				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("stop control ignored")
 			}
