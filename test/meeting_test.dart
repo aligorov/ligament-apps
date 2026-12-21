@@ -14,6 +14,45 @@ void main() {
   final guest = base.resolve(path);
   final response = {'path': path, 'id': id, 'title': 'Demo', 'ticket': ticket};
 
+  test('inbox and live meeting notices only link to the configured portal', () {
+    const notice = {
+      'source': 'meet',
+      'meeting_id': id,
+      'meeting_event': 'materials',
+      'body': 'https://other.invalid/action',
+      'url': 'https://other.invalid/',
+      'ticket': 'private',
+    };
+    for (final item in [
+      notice,
+      {'data': notice}
+    ]) {
+      final target =
+          MeetingNotification.parse(item, 'https://example.org:8443/');
+      expect(target?.materials, isTrue);
+      expect(target?.uri.toString(),
+          'https://example.org:8443/me/chat?meeting_id=$id');
+    }
+    for (final url in [
+      'https://me:password@example.org',
+      'http://example.org',
+      'javascript:alert(1)',
+      'https://example.org/?ticket=secret',
+      ''
+    ]) {
+      expect(MeetingNotification.parse(notice, url), isNull);
+    }
+    for (final invalid in [
+      {...notice, 'source': 'other'},
+      {...notice, 'meeting_id': '$id&next=https://other.invalid'},
+      {...notice, 'meeting_id': '00000000-0000-0000-0000-000000000000'},
+      {...notice, 'meeting_id': 3},
+      {'body': 'https://example.org/me/chat?meeting_id=$id'},
+    ]) {
+      expect(MeetingNotification.parse(invalid, base.toString()), isNull);
+    }
+  });
+
   test('only share the exact invitation, restrict the proof to this origin',
       () {
     expect(MeetingLaunch.accepts(base, guest), isTrue);

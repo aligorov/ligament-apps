@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import '../models/meeting.dart';
 import '../services/auth_state.dart';
+import '../widgets/meeting_notification_link.dart';
 import '../i18n/app_strings.dart';
 
 /// Модальное окно / панель «Центр уведомлений» (Notification Inbox)
@@ -347,6 +349,7 @@ class _NotificationsModalState extends State<NotificationsModal> {
     bool isRu,
   ) {
     final id = item['id']?.toString() ?? '';
+    final meeting = MeetingNotification.parse(item, auth.serverUrl);
     final isRead = item['is_read'] == true || item['read_at'] != null;
     final subject = item['subject']?.toString() ?? (isRu ? 'Уведомление' : 'Notification');
     final body = item['body']?.toString() ?? '';
@@ -470,7 +473,7 @@ class _NotificationsModalState extends State<NotificationsModal> {
                       ],
                     ],
                   ),
-                  if (body.isNotEmpty) ...[
+                  if (body.isNotEmpty && meeting?.materials != true) ...[
                     const SizedBox(height: 5),
                     Text(
                       body,
@@ -480,6 +483,10 @@ class _NotificationsModalState extends State<NotificationsModal> {
                         height: 1.35,
                       ),
                     ),
+                  ],
+                  if (meeting != null) ...[
+                    const SizedBox(height: 8),
+                    MeetingNotificationLink(target: meeting, notificationId: id),
                   ],
                   if (imageUrl.isNotEmpty) ...[
                     const SizedBox(height: 8),
@@ -511,7 +518,10 @@ class _NotificationsModalState extends State<NotificationsModal> {
                     ),
                   ],
                   const SizedBox(height: 8),
-                  Row(
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       // Бейдж темы/источника
                       Container(
@@ -532,7 +542,6 @@ class _NotificationsModalState extends State<NotificationsModal> {
                         ),
                       ),
                       if (status.isNotEmpty) ...[
-                        const SizedBox(width: 6),
                         Text(
                           status,
                           style: const TextStyle(
@@ -541,7 +550,6 @@ class _NotificationsModalState extends State<NotificationsModal> {
                           ),
                         ),
                       ],
-                      const Spacer(),
                       if (timeStr.isNotEmpty) ...[
                         Text(
                           timeStr,
@@ -552,7 +560,6 @@ class _NotificationsModalState extends State<NotificationsModal> {
                         ),
                       ],
                       if (isRead) ...[
-                        const SizedBox(width: 6),
                         const Icon(
                           Icons.done_all,
                           size: 14,

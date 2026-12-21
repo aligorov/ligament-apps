@@ -1,3 +1,55 @@
+/// Inbox entries carry meeting metadata directly. Live notifications put
+/// the same fields inside data. The destination belongs to the active Core.
+class MeetingNotification {
+  const MeetingNotification._(this.uri, this.materials);
+
+  final Uri uri;
+  final bool materials;
+
+  static final _id = RegExp(
+    r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+    caseSensitive: false,
+  );
+
+  static MeetingNotification? parse(
+    Map<String, Object?> notification,
+    String? serverUrl,
+  ) {
+    final nested = notification['data'];
+    final fields =
+        nested is Map<Object?, Object?> && nested.containsKey('meeting_id')
+            ? nested
+            : notification;
+    final id = fields['meeting_id'];
+    final event = fields['meeting_event'];
+    if ((fields['source'] ?? fields['topic']) != 'meet' ||
+        id is! String ||
+        !_id.hasMatch(id) ||
+        id == '00000000-0000-0000-0000-000000000000' ||
+        event is! String ||
+        event.isEmpty) {
+      return null;
+    }
+    final base = Uri.tryParse(serverUrl?.trim() ?? '');
+    if (base == null ||
+        base.host.isEmpty ||
+        base.userInfo.isNotEmpty ||
+        base.hasQuery ||
+        base.hasFragment ||
+        (base.scheme != 'https' &&
+            !(base.scheme == 'http' &&
+                const ['localhost', '127.0.0.1', '::1'].contains(base.host)))) {
+      return null;
+    }
+    final prefix = base.path.replaceFirst(RegExp(r'/+$'), '');
+    final uri = base.replace(
+      path: '$prefix/me/chat',
+      queryParameters: {'meeting_id': id.toLowerCase()},
+    );
+    return MeetingNotification._(uri, event == 'materials');
+  }
+}
+
 /// Never place the one-time identity proof on the clipboard or in chat.
 class MeetingLaunch {
   final String title;

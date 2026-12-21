@@ -481,7 +481,6 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     final subject = item['subject']?.toString() ?? (isRu ? 'Уведомление' : 'Notification');
     final body = item['body']?.toString() ?? '';
     final topic = (item['topic']?.toString() ?? item['source']?.toString() ?? 'system').trim();
-    final source = (item['source']?.toString() ?? topic).toLowerCase();
     final imageUrl = (item['image_url']?.toString() ?? item['image']?.toString() ?? '').trim();
 
     DateTime? createdAt;
@@ -541,17 +540,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         // Открываем модальный просмотр с полным текстом
         showDialog(
           context: context,
-          builder: (_) => NotificationPopupDialog(
-            notification: {
-              'id': id,
-              'title': subject,
-              'body': body,
-              'source': source,
-              'topic': topic,
-              'image_url': imageUrl,
-              'created_at': rawCreated,
-            },
-          ),
+          builder: (_) => NotificationPopupDialog(notification: item),
         );
         if (!isRead && id.isNotEmpty) {
           auth.markNotificationRead(id);
@@ -655,7 +644,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                     ),
                   ],
                   const SizedBox(height: 8),
-                  Row(
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -674,7 +666,6 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                           ),
                         ),
                       ),
-                      const Spacer(),
                       if (timeStr.isNotEmpty)
                         Text(
                           timeStr,
@@ -684,7 +675,6 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                           ),
                         ),
                       if (isRead) ...[
-                        const SizedBox(width: 6),
                         const Icon(
                           Icons.done_all,
                           size: 14,

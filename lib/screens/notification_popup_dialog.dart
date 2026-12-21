@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import '../models/meeting.dart';
 import '../services/auth_state.dart';
+import '../widgets/meeting_notification_link.dart';
 import 'notifications_modal.dart';
 
 /// Всплывающее диалоговое окно для входящих текстовых push-уведомлений
@@ -23,6 +25,7 @@ class NotificationPopupDialog extends StatelessWidget {
         notification['subject']?.toString() ??
         (isRu ? 'Новое уведомление' : 'New Notification');
     final body = notification['body']?.toString() ?? '';
+    final meeting = MeetingNotification.parse(notification, auth.serverUrl);
     final topic = (notification['topic']?.toString() ?? notification['source']?.toString() ?? 'system').trim();
     final imageUrl = (notification['image_url']?.toString() ?? notification['image']?.toString() ?? '').trim();
 
@@ -113,7 +116,10 @@ class NotificationPopupDialog extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 4),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -132,7 +138,6 @@ class NotificationPopupDialog extends StatelessWidget {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
                     Text(
                       timeStr,
                       style: const TextStyle(
@@ -209,62 +214,72 @@ class NotificationPopupDialog extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
               ],
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0F172A),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFF334155)),
-                ),
-                child: SelectableText(
-                  body.isNotEmpty ? body : (isRu ? 'Текст уведомления отсутствует' : 'No message body'),
-                  style: const TextStyle(
-                    color: Color(0xFFF1F5F9),
-                    fontSize: 14,
-                    height: 1.45,
+              if (meeting == null || !meeting.materials)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0F172A),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFF334155)),
+                  ),
+                  child: SelectableText(
+                    body.isNotEmpty ? body : (isRu ? 'Текст уведомления отсутствует' : 'No message body'),
+                    style: const TextStyle(
+                      color: Color(0xFFF1F5F9),
+                      fontSize: 14,
+                      height: 1.45,
+                    ),
                   ),
                 ),
-              ),
+              if (meeting != null) ...[
+                if (!meeting.materials) const SizedBox(height: 12),
+                MeetingNotificationLink(target: meeting, notificationId: id),
+              ],
             ],
           ),
         ),
       ),
       actions: [
-        Row(
-          children: [
-            TextButton.icon(
-              onPressed: () {
-                Navigator.of(context).pop();
-                NotificationsModal.show(context);
-              },
-              icon: const Icon(Icons.all_inbox_rounded, size: 16, color: Color(0xFF94A3B8)),
-              label: Text(
-                isRu ? 'Все' : 'All',
-                style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+        SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            runSpacing: 4,
+            children: [
+              TextButton.icon(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  NotificationsModal.show(context);
+                },
+                icon: const Icon(Icons.all_inbox_rounded, size: 16, color: Color(0xFF94A3B8)),
+                label: Text(
+                  isRu ? 'Все' : 'All',
+                  style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                ),
               ),
-            ),
-            const Spacer(),
-            ElevatedButton.icon(
-              onPressed: () {
-                if (id.isNotEmpty) {
-                  auth.markNotificationRead(id);
-                }
-                Navigator.of(context).pop();
-              },
-              icon: const Icon(Icons.check, size: 18),
-              label: Text(
-                isRu ? 'Понятно' : 'Got it',
-                style: const TextStyle(fontWeight: FontWeight.bold),
+              ElevatedButton.icon(
+                onPressed: () {
+                  if (id.isNotEmpty) {
+                    auth.markNotificationRead(id);
+                  }
+                  Navigator.of(context).pop();
+                },
+                icon: const Icon(Icons.check, size: 18),
+                label: Text(
+                  isRu ? 'Понятно' : 'Got it',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0284C7),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
               ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF0284C7),
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ],
     );

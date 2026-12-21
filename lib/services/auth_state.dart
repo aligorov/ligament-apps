@@ -1219,7 +1219,7 @@ class AuthState extends ChangeNotifier {
         'id': notifId,
         'title': title,
         'body': body,
-        'source': msg['source'] ?? msg['category'] ?? 'system',
+        'source': msg['source'] ?? (data is Map ? data['source'] : null) ?? msg['category'] ?? 'system',
         'data': msg['data'],
         'created_at': msg['timestamp'] ?? DateTime.now().toIso8601String(),
       };

@@ -1,12 +1,86 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ligament_authenticator/services/auth_state.dart';
 import 'package:ligament_authenticator/screens/notifications_modal.dart';
+import 'package:ligament_authenticator/screens/notifications_screen.dart';
 import 'package:ligament_authenticator/screens/notification_popup_dialog.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  const meetingId = 'c0d2599a-0123-4ba9-9111-a520e9c58f10';
+  const notice = {
+    'id': 'example',
+    'subject': 'Материалы встречи готовы',
+    'body': 'Открыть доступные материалы в Ligament',
+    'source': 'meet',
+    'meeting_id': meetingId,
+    'meeting_event': 'materials',
+    'created_at': '2026-12-21T06:44:48Z',
+  };
+  testWidgets('a saved message opens exactly its meeting and can be copied', (tester) async {
+    final auth = AuthState()
+      ..serverUrl = 'https://example.org/'
+      ..notifications = [notice];
+    const launcher = MethodChannel('plugins.flutter.io/url_launcher');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? opened, copied;
+    messenger.setMockMethodCallHandler(launcher, (call) async {
+      opened = call.arguments['url'] as String;
+      return true;
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'] as String;
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(launcher, null);
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+    await tester.pumpWidget(ChangeNotifierProvider.value(
+      value: auth,
+      child: const MaterialApp(home: NotificationsScreen()),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Материалы встречи готовы'));
+    await tester.pumpAndSettle();
+    expect(find.text('Открыть материалы'), findsOneWidget);
+    await tester.tap(find.text('Открыть материалы'));
+    await tester.pumpAndSettle();
+    expect(opened, 'https://example.org/me/chat?meeting_id=$meetingId');
+    await tester.tap(find.byTooltip('Скопировать ссылку'));
+    await tester.pumpAndSettle();
+    expect(copied, opened);
+  });
+
+  testWidgets('live invitations and inbox sheet retain their destination on mobile', (tester) async {
+    tester.view.physicalSize = const Size(320, 680);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final auth = AuthState()
+      ..serverUrl = 'https://example.org'
+      ..notifications = [notice];
+    await tester.pumpWidget(ChangeNotifierProvider.value(
+      value: auth,
+      child: const MaterialApp(home: Scaffold(body: NotificationPopupDialog(
+        notification: {
+          'title': 'Приглашение на встречу',
+          'body': 'Планёрка',
+          'data': {'topic': 'meet', 'meeting_event': 'invite', 'meeting_id': meetingId},
+        },
+      ))),
+    ));
+    expect(find.text('Открыть встречу'), findsOneWidget);
+    expect(find.text('Планёрка'), findsOneWidget);
+    await tester.pumpWidget(ChangeNotifierProvider.value(
+      value: auth,
+      child: const MaterialApp(home: Scaffold(body: NotificationsModal())),
+    ));
+    expect(find.text('Открыть материалы'), findsOneWidget);
+  });
 
   group('AuthState Notifications Logic', () {
     testWidgets('notifications state initializes empty', (tester) async {
