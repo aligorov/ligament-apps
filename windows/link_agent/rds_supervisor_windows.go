@@ -26,41 +26,40 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 
 	// Bind RDP confirmation and the visible indicator to the same logon.
 	expected := active.wtsSession
-	if active.captureKind != "console" {
-		expected.IsRDP = true
-		_, expected.LogonTime = queryWTSSessionLockAndLogon(wtsSessionID)
-	}
 	if state := currentRecordingSession(expected); state != "" {
 		return state
 	}
 	// RDP keeps its existing per-session confirmation. Console recording
 	// starts from Core's switch and still cannot capture before its indicator.
 	if active.captureKind != "console" {
-
 		notice := wtsapi.NewProc("WTSSendMessageW")
-		if notice.Find() != nil {
-			return reason
+		if err := notice.Find(); err != nil {
+			s.logf("[RDS] confirmation unavailable: wts=%d error=%v", wtsSessionID, err)
+			return "rdp_consent_unavailable"
 		}
-		title, _ := windows.UTF16FromString("Ligament Recorder")
-		body := "Разрешить запись экрана до отключения этого сеанса RDP? Запись будет храниться в архиве организации."
+		const timeoutSeconds = 35
+		title, _ := windows.UTF16FromString("Ligament Recorder — запись экрана RDP")
+		body := "Разрешить запись экрана до отключения этого сеанса RDP?\n\nЗапись сохранится в архиве организации."
 		if active.analysisEnabled {
 			body += " Для этой записи разрешён анализ с помощью ИИ."
 		}
+		body += fmt.Sprintf("\n\nЕсли не ответить за %d секунд, запись не начнётся.", timeoutSeconds)
 		message, _ := windows.UTF16FromString(body)
-		const yesNoDefaultNo = 0x04 | 0x100 | 0x40
-		const idYes = 6
+		const style = windows.MB_YESNO | windows.MB_DEFBUTTON2 | windows.MB_ICONINFORMATION |
+			windows.MB_TOPMOST | windows.MB_SETFOREGROUND
 		type confirmation struct {
 			ok    uintptr
 			reply uint32
+			err   error
 		}
 		answer := make(chan confirmation, 1)
 		// WTSSendMessage cannot be canceled. The bounded call may finish after a
 		// stop request, but its result must never start capture in that case.
 		go func() {
 			var reply uint32
-			ok, _, _ := notice.Call(0, uintptr(wtsSessionID), uintptr(unsafe.Pointer(&title[0])), uintptr((len(title)-1)*2),
-				uintptr(unsafe.Pointer(&message[0])), uintptr((len(message)-1)*2), yesNoDefaultNo, 35, uintptr(unsafe.Pointer(&reply)), 1)
-			answer <- confirmation{ok, reply}
+			ok, _, err := notice.Call(0, uintptr(wtsSessionID), uintptr(unsafe.Pointer(&title[0])), uintptr((len(title)-1)*2),
+				uintptr(unsafe.Pointer(&message[0])), uintptr((len(message)-1)*2), style, timeoutSeconds, uintptr(unsafe.Pointer(&reply)), 1)
+			answer <- confirmation{ok, reply, err}
 		}()
 		var response confirmation
 		select {
@@ -71,14 +70,17 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 		if state := currentRecordingSession(expected); state != "" {
 			return state
 		}
-		if response.ok == 0 {
-			return reason
+		if ctx.Err() != nil {
+			return "service_shutdown"
 		}
-		if response.reply != idYes {
-			reason = "recording_declined"
-			return reason
+		if failure := rdpConfirmationFailure(response.ok != 0, response.reply); failure != "" {
+			if response.ok == 0 {
+				s.logf("[RDS] confirmation failed: wts=%d error=%v", wtsSessionID, response.err)
+			} else {
+				s.logf("[RDS] confirmation ended: wts=%d reason=%s reply=%d", wtsSessionID, failure, response.reply)
+			}
+			return failure
 		}
-
 	}
 
 	pipeNonce := make([]byte, 8)

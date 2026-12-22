@@ -66,6 +66,7 @@ func TestRDSSupervisor_Lifecycle(t *testing.T) {
 		Domain:       "CORP",
 		ClientIP:     "192.168.1.100",
 		ClientName:   "DESKTOP-1",
+		LogonTime:    time.Now(),
 		ProtocolType: WTSProtocolRDP,
 		IsRDP:        true,
 		IsActive:     true,
@@ -95,6 +96,8 @@ func TestRDSSupervisor_Lifecycle(t *testing.T) {
 	ctx := context.Background()
 	policy := RDSSessionStartPolicy{
 		WTSSessionID:  2,
+		Username:      session.Username,
+		Domain:        session.Domain,
 		SessionID:     "core-sess-uuid",
 		Record:        true,
 		RecorderURL:   ts.URL + "/batch",

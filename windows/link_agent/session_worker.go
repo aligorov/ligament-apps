@@ -367,18 +367,41 @@ func (b *SessionWorkerBroker) Handler(ctx context.Context, message []byte, send 
 		rds := b.rdsSupervisor
 		srvURL := b.serverURL
 		b.mu.Unlock()
-		if rds != nil {
-			var policy RDSSessionStartPolicy
-			if err := json.Unmarshal(envelope.Payload, &policy); err != nil || policy.SessionID == "" {
-				_ = json.Unmarshal(message, &policy)
-			}
-			if strings.HasPrefix(policy.RecorderURL, "/") && srvURL != "" {
-				policy.RecorderURL = strings.TrimRight(srvURL, "/") + policy.RecorderURL
-			}
-			go func() {
-				_ = rds.ApplySessionPolicy(ctx, policy)
-			}()
+		var policy RDSSessionStartPolicy
+		err := json.Unmarshal(envelope.Payload, &policy)
+		if err != nil || policy.SessionID == "" {
+			policy = RDSSessionStartPolicy{}
+			err = json.Unmarshal(message, &policy)
 		}
+		if err != nil || !policy.Record || !validUUID(policy.SessionID) || policy.WTSSessionID == 0 {
+			return nil
+		}
+		endRejected := func(reason string) {
+			_ = b.SendFrame(map[string]any{"type": "rdp_session_end", "session_id": policy.SessionID,
+				"wts_session_id": policy.WTSSessionID, "reason": reason, "recording_confirmed": false})
+		}
+		if policy.CaptureKind != "" && policy.CaptureKind != "rdp" || policy.IngestToken == "" || policy.RecorderURL == "" {
+			endRejected("invalid_policy")
+			return nil
+		}
+		if rds == nil {
+			endRejected("capture_unavailable")
+			return nil
+		}
+		if strings.HasPrefix(policy.RecorderURL, "/") && srvURL != "" {
+			policy.RecorderURL = strings.TrimRight(srvURL, "/") + policy.RecorderURL
+		}
+		go func() {
+			if err := rds.ApplySessionPolicy(ctx, policy); err != nil {
+				reason := "capture_unavailable"
+				if errors.Is(err, errRDPRequestExpired) {
+					reason = "rdp_request_expired"
+				} else if errors.Is(err, errConsoleSessionBusy) {
+					reason = "session_changed"
+				}
+				endRejected(reason)
+			}
+		}()
 		return nil
 	case "host_lock":
 		var cmd struct {

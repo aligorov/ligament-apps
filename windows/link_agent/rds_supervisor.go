@@ -2,6 +2,7 @@ package linkagent
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
@@ -14,11 +15,13 @@ var (
 	errConsoleInvalidPolicy  = errors.New("console recording: invalid policy")
 	errConsoleSessionBusy    = errors.New("console recording: another recording is active")
 	errConsoleSessionChanged = errors.New("console recording: active user changed or unavailable")
+	errRDPRequestExpired     = errors.New("rdp recording: connection request superseded")
 )
 
 // RDSSessionStartPolicy is returned by Core upon rdp_session_start or an explicit console recording request.
 type RDSSessionStartPolicy struct {
 	WTSSessionID  uint32    `json:"wts_session_id"`
+	RDPRequestID  string    `json:"rdp_request_id,omitempty"`
 	Username      string    `json:"username"`
 	Domain        string    `json:"domain"`
 	LogonTime     time.Time `json:"logon_time,omitempty"`
@@ -39,6 +42,7 @@ type RDSSessionStartPolicy struct {
 
 type activeRDSSession struct {
 	wtsSession      WTSSession
+	pendingRequest  string
 	captureKind     string
 	expiresAt       time.Time
 	requesterName   string
@@ -95,6 +99,41 @@ func (s *RDSSupervisor) logf(format string, args ...any) {
 	}
 }
 
+// WTSSendMessageW returns a delivery result separately from the dialog reply.
+// Only a synchronous IDYES permits the worker to start.
+func rdpConfirmationFailure(delivered bool, reply uint32) string {
+	if !delivered {
+		return "rdp_consent_unavailable"
+	}
+	switch reply {
+	case 6: // IDYES
+		return ""
+	case 7: // IDNO
+		return "rdp_consent_declined"
+	case 32000: // IDTIMEOUT
+		return "rdp_consent_timeout"
+	default:
+		return "rdp_consent_unconfirmed"
+	}
+}
+
+func incompleteRecording(reason string) bool {
+	switch reason {
+	case "recording_declined", "rdp_consent_declined", "rdp_consent_timeout", "rdp_consent_unavailable",
+		"rdp_consent_unconfirmed", "capture_unavailable", "indicator_unavailable", "recording_revoked":
+		return true
+	}
+	return false
+}
+
+func retryRDPAfterUnlock(reason string) bool {
+	switch reason {
+	case "rdp_consent_timeout", "rdp_consent_unavailable", "capture_unavailable", "indicator_unavailable":
+		return true
+	}
+	return false
+}
+
 func (s *RDSSupervisor) finishRecording(ctx context.Context, sess *activeRDSSession, reason string) bool {
 	if sess.recorder == nil {
 		return true
@@ -102,7 +141,7 @@ func (s *RDSSupervisor) finishRecording(ctx context.Context, sess *activeRDSSess
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	status := "completed"
-	if reason == "recording_declined" || reason == "capture_unavailable" || reason == "indicator_unavailable" || reason == "recording_revoked" {
+	if incompleteRecording(reason) {
 		status = "incomplete"
 	}
 	for {
@@ -142,7 +181,7 @@ func (s *RDSSupervisor) completeSession(id uint32, sess *activeRDSSession, reaso
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		confirmed := s.finishRecording(ctx, sess, reason)
 		cancel()
-		if reason == "recording_declined" || reason == "capture_unavailable" || reason == "indicator_unavailable" || reason == "recording_revoked" {
+		if incompleteRecording(reason) {
 			confirmed = false
 		}
 		if s.sendToCore != nil {
@@ -157,19 +196,28 @@ func (s *RDSSupervisor) completeSession(id uint32, sess *activeRDSSession, reaso
 }
 
 func (s *RDSSupervisor) HandleSessionLogon(session WTSSession) {
-	if !session.IsRDP || !session.IsActive || session.IsLocked || session.Username == "" {
+	if !session.IsRDP || s.sendToCore == nil || recordingSessionState(session, session) != "" {
 		return
 	}
-	s.mu.RLock()
-	_, exists := s.sessions[session.SessionID]
-	s.mu.RUnlock()
-	if exists {
+	// Logon, RemoteConnect and polling can all see the same desktop before
+	// Core answers. Reserve one request. An excluded host may receive no ACK.
+	s.mu.Lock()
+	current := s.sessions[session.SessionID]
+	if current != nil && (current.pendingRequest == "" || time.Now().Before(current.expiresAt)) {
+		s.mu.Unlock()
 		return
 	}
-	if s.sendToCore != nil {
-		_ = s.sendToCore(map[string]any{"type": "rdp_session_start", "wts_session_id": session.SessionID,
-			"username": session.Username, "domain": session.Domain, "client_ip": session.ClientIP,
-			"client_name": session.ClientName, "protocol_type": session.ProtocolType})
+	pending := &activeRDSSession{wtsSession: session, pendingRequest: rand.Text(), expiresAt: time.Now().Add(30 * time.Second)}
+	s.sessions[session.SessionID] = pending
+	s.mu.Unlock()
+	if err := s.sendToCore(map[string]any{"type": "rdp_session_start", "wts_session_id": session.SessionID,
+		"rdp_request_id": pending.pendingRequest, "username": session.Username, "domain": session.Domain,
+		"client_ip": session.ClientIP, "client_name": session.ClientName, "protocol_type": session.ProtocolType}); err != nil {
+		s.mu.Lock()
+		if s.sessions[session.SessionID] == pending {
+			delete(s.sessions, session.SessionID)
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -201,9 +249,6 @@ func (s *RDSSupervisor) SyncActiveSessions(sessions []WTSSession) {
 	byID := make(map[uint32]WTSSession, len(sessions))
 	for _, sess := range sessions {
 		byID[sess.SessionID] = sess
-		if sess.IsRDP && sess.State == WTSActive && sess.Username != "" {
-			s.HandleSessionLogon(sess)
-		}
 	}
 	s.mu.Lock()
 	var stops []*activeRDSSession
@@ -214,7 +259,10 @@ func (s *RDSSupervisor) SyncActiveSessions(sessions []WTSSession) {
 			live = exists && consoleSessionMatches(active.wtsSession, actual) && time.Now().Before(active.expiresAt)
 		} else if live && actual.IsLocked {
 			// A lock may clear a failed RDP attempt, never an explicit refusal.
-			live = active.coreSessionID == "" && active.stopReason != "capture_unavailable" && active.stopReason != "indicator_unavailable"
+			live = active.coreSessionID == "" && active.pendingRequest == "" && !retryRDPAfterUnlock(active.stopReason)
+		} else if live {
+			// WTS numbers can be reused even if a disconnect event was lost.
+			live = recordingSessionState(active.wtsSession, actual) == ""
 		}
 		if !live {
 			delete(s.sessions, id)
@@ -227,25 +275,26 @@ func (s *RDSSupervisor) SyncActiveSessions(sessions []WTSSession) {
 		if active.coreSessionID == "" {
 			continue
 		}
-		reason := "session_inactive"
-		if active.captureKind == "console" {
-			reason = recordingSessionState(active.wtsSession, byID[id])
-			if reason == "" {
-				reason = "duration_elapsed"
-			}
-		} else if byID[id].IsLocked {
-			reason = "session_locked"
+		reason := recordingSessionState(active.wtsSession, byID[id])
+		if reason == "" {
+			reason = "duration_elapsed"
 		}
 		s.completeSession(id, active, reason)
+	}
+	for _, sess := range sessions {
+		s.HandleSessionLogon(sess)
 	}
 }
 
 // Cancel immediately on lock, even between samples. The capture loop
 // finalizes its own segment. Keep any previous RDP refusal in place.
 func (s *RDSSupervisor) HandleSessionLock(sessionID uint32) {
-	s.mu.RLock()
+	s.mu.Lock()
 	active := s.sessions[sessionID]
-	s.mu.RUnlock()
+	if active != nil && active.coreSessionID == "" && (active.pendingRequest != "" || retryRDPAfterUnlock(active.stopReason)) {
+		delete(s.sessions, sessionID)
+	}
+	s.mu.Unlock()
 	if active != nil && active.coreSessionID != "" {
 		active.stop("session_locked")
 	}
@@ -321,8 +370,21 @@ func (s *RDSSupervisor) ApplySessionPolicy(ctx context.Context, policy RDSSessio
 	s.mu.RLock()
 	previous := s.sessions[policy.WTSSessionID]
 	s.mu.RUnlock()
-	if previous != nil {
-		if policy.CaptureKind == "console" && previous.coreSessionID != policy.SessionID {
+	if policy.CaptureKind != "console" {
+		if previous != nil && previous.coreSessionID == policy.SessionID && policy.SessionID != "" {
+			return nil
+		}
+		// An older Core does not echo the request ID. In either case bind
+		// confirmation to the desktop observed when the request was sent.
+		if previous == nil || previous.pendingRequest == "" || !time.Now().Before(previous.expiresAt) ||
+			policy.RDPRequestID != "" && policy.RDPRequestID != previous.pendingRequest ||
+			!strings.EqualFold(policy.Username, previous.wtsSession.Username) ||
+			!strings.EqualFold(policy.Domain, previous.wtsSession.Domain) {
+			return errRDPRequestExpired
+		}
+		expected = previous.wtsSession
+	} else if previous != nil {
+		if previous.coreSessionID != policy.SessionID {
 			return errConsoleSessionBusy
 		}
 		return nil
@@ -354,9 +416,12 @@ func (s *RDSSupervisor) ApplySessionPolicy(ctx context.Context, policy RDSSessio
 		requesterName: policy.RequesterName, analysisEnabled: policy.EffectiveMode == "record+AI",
 		coreSessionID: policy.SessionID, cancel: cancel, captureDone: make(chan struct{}), recorder: recorder, startedAt: time.Now().UTC()}
 	s.mu.Lock()
-	if s.sessions[policy.WTSSessionID] != nil {
+	if current := s.sessions[policy.WTSSessionID]; current != previous {
 		s.mu.Unlock()
 		cancel()
+		if current != nil && current.coreSessionID == policy.SessionID {
+			return nil
+		}
 		return errConsoleSessionBusy
 	}
 	s.sessions[policy.WTSSessionID] = active
