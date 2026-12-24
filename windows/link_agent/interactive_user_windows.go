@@ -88,6 +88,8 @@ func ResolveTargetSession(unattended bool) (*InteractiveSession, string, error) 
 				Username:  "",
 			}, `winsta0\default`, nil
 		}
+		// A disconnected console must not silently select a sole RDP user.
+		return nil, "", ErrNoActiveInteractiveUser
 	}
 
 	active, err := enumerateInteractiveSessions()

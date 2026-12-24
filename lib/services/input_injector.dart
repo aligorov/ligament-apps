@@ -135,6 +135,7 @@ class InputInjector {
   void Function(int, bool)? _nativeSendVk;
   void Function(int, int, int, int, int, int)? _nativeSendMouse;
   void Function()? _nativeSendSas;
+  bool get hasWindowsSecurityShortcut => !kIsWeb && Platform.isWindows && _nativeSendSas != null;
   void Function(bool)? _nativeSetKeepAwake;
   void Function(ffi.Pointer<Utf8>)? _nativeSetDesktopScope;
   int Function()? _nativeConsumeDesktopChanged;
@@ -991,8 +992,8 @@ class InputInjector {
   /// прав администратора (BlockInput молча отказывает в юзер-процессе) и
   /// пропускают инъекции самого агента (LLKHF/LLMHF_INJECTED), чтобы инженер
   /// сохранял управление. Курсор не ограничиваем: это блокирует и удалённую мышь.
-  void setInputBlocked(bool blocked) {
-    if (kIsWeb) return;
+  bool setInputBlocked(bool blocked) {
+    if (kIsWeb) return false;
     try {
       if (Platform.isWindows) {
         if (blocked) {
@@ -1003,18 +1004,21 @@ class InputInjector {
           // LL hooks reject physical input and pass injected mouse events.
           // A 1x1 ClipCursor also traps the operator's SendInput/SetCursorPos.
           _winClipCursor?.call(ffi.Pointer.fromAddress(0));
+          return rc == 0;
         } else {
-          _nativeRemoveBlock?.call();
+          final removed = _nativeRemoveBlock?.call() == 0;
           _winClipCursor?.call(ffi.Pointer.fromAddress(0));
           _winBlockInput?.call(0);
+          return removed;
         }
       } else if (Platform.isMacOS) {
         // CGAssociateMouseAndMouseCursorPosition: 0 отключает физическое движение курсора мышью
-        _cgAssociateMouse?.call(blocked ? 0 : 1);
+        return _cgAssociateMouse?.call(blocked ? 0 : 1) == 0;
       }
     } catch (e) {
       debugPrint('input_injector: ошибка изменения блокировки ввода: $e');
     }
+    return false;
   }
 
   /// Удерживает сеанс Windows от ухода в блокировку экрана/сон во время активной сессии.
@@ -1122,11 +1126,8 @@ class InputInjector {
           _sendWinCombo([vkControl, 'A'.codeUnitAt(0)]);
           break;
         case 'ctrl_alt_del':
-          if (_nativeSendSas != null) {
-            _nativeSendSas!();
-          } else {
-            _sendWinCombo([vkControl, vkShift, vkEscape]);
-          }
+          // Ctrl+Shift+Esc is a different command, never a fallback for SAS.
+          _nativeSendSas?.call();
           break;
         case 'task_mgr':
         case 'ctrl_shift_esc':

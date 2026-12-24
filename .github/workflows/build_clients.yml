@@ -60,6 +60,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Flutter remote input tests failed' }
           flutter test test/support_approval_modal_test.dart test/link_agent_binding_service_test.dart
           if ($LASTEXITCODE -ne 0) { throw 'SOS approval or Link binding regression tests failed' }
+          flutter test test/link_display_test.dart test/link_catalog_actions_test.dart test/link_catalog_virtualization_test.dart test/link_file_manager_actions_test.dart test/link_step_up_dialog_test.dart test/support_operator_link_lifecycle_test.dart
+          if ($LASTEXITCODE -ne 0) { throw 'Link display and operator regression tests failed' }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
           cmd /c "`"$vcvars`" && cl /nologo /std:c++17 /EHsc /DNOMINMAX windows\tests\remote_mouse_input_test.cpp /Fe:remote_mouse_input_test.exe user32.lib && remote_mouse_input_test.exe"

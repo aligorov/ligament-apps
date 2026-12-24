@@ -449,6 +449,7 @@ func readServiceConfig() (linkagent.AgentWSConfig, error) {
 		"windows_service": true,
 		"session0":        true,
 	})
+	linkagent.ReportDisplayCapabilities(config.Capabilities)
 	config.InteractiveUser = linkagent.CurrentInteractiveUser
 	config.LocalIPs = linkagent.CurrentLocalIPs
 	config.Telemetry = linkagent.CollectHostTelemetry

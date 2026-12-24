@@ -53,6 +53,20 @@ func TestResolveInteractiveSession(t *testing.T) {
 		}
 	})
 
+	t.Run("missing physical console never selects an RDP user", func(t *testing.T) {
+		enumerateInteractiveSessions = func() ([]InteractiveSession, error) {
+			return []InteractiveSession{{SessionID: 4, Username: "rdp"}}, nil
+		}
+		origConsole := getActiveConsoleSessionID
+		defer func() { getActiveConsoleSessionID = origConsole }()
+		for _, id := range []uint32{0, 0xFFFFFFFF} {
+			getActiveConsoleSessionID = func() uint32 { return id }
+			if s, _, err := ResolveTargetSession(true); s != nil || !errors.Is(err, ErrNoActiveInteractiveUser) {
+				t.Fatalf("console %d selected %v, err=%v", id, s, err)
+			}
+		}
+	})
+
 	t.Run("unattended logon screen fallback", func(t *testing.T) {
 		enumerateInteractiveSessions = func() ([]InteractiveSession, error) {
 			return nil, nil

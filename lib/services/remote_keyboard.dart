@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 class RemoteKeyboard {
   final Map<PhysicalKeyboardKey, Map<String, dynamic>> _pressed = {};
 
+  bool isPressed(PhysicalKeyboardKey key) => _pressed.containsKey(key);
+
   Map<String, dynamic> message(KeyEvent event) {
     final down = event is KeyDownEvent || event is KeyRepeatEvent;
     final rawLabel = event.logicalKey.keyLabel;

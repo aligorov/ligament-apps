@@ -77,6 +77,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
   String? _activeNumberMatch;
   Map<String, dynamic>? _targetDevice;
   int _secondsLeft = 60;
+  int _lifetime = 60;
   Timer? _countdownTimer;
   Timer? _pollTimer;
 
@@ -134,7 +135,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
 
       final ip = opts['client_ip']?.toString() ?? widget.clientIp ?? auth.clientIp ?? '—';
       final hasTotp = opts['has_totp'] == true;
-      final hasPasskey = opts['has_passkey'] == true || true;
+      final hasPasskey = opts['has_passkey'] == true;
       final rawDevices = opts['devices'];
       final List<Map<String, dynamic>> parsedDevices = [];
       if (rawDevices is List) {
@@ -164,6 +165,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
   }
 
   Future<void> _startPush(Map<String, dynamic> device) async {
+    if (_isLoading) return;
     final deviceId = device['id']?.toString() ?? '';
     if (deviceId.isEmpty) return;
 
@@ -176,13 +178,15 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
 
     try {
       final res = await auth.beginStepUpPush(deviceId);
-      if (!mounted) return;
-
       final challengeId = res['challenge_id']?.toString();
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) {
+        if (challengeId != null) await auth.cancelStepUpPush(challengeId);
+        return;
+      }
       final numberMatch = res['number_match']?.toString();
       final ttl = (res['expires_in_seconds'] as int?) ?? 60;
 
-      if (challengeId == null || numberMatch == null) {
+      if (challengeId == null || challengeId.isEmpty || numberMatch == null || ttl <= 0) {
         throw StateError('Invalid server response');
       }
 
@@ -190,6 +194,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
         _activeChallengeId = challengeId;
         _activeNumberMatch = numberMatch;
         _secondsLeft = ttl;
+        _lifetime = ttl;
         _isLoading = false;
         _state = _StepState.pushWaiting;
       });
@@ -213,24 +218,29 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
         return;
       }
       setState(() {
-        if (_secondsLeft > 0) {
-          _secondsLeft--;
-        } else {
+        if (_secondsLeft > 0) _secondsLeft--;
+        if (_secondsLeft == 0) {
           _stopTimers();
+          unawaited(context.read<AuthState>().cancelStepUpPush(challengeId));
+          _activeChallengeId = null;
+          _state = _StepState.selection;
           _error = context.stringsRead.stepUpRequestExpired;
         }
       });
     });
 
+    var polling = false;
     _pollTimer = Timer.periodic(const Duration(milliseconds: 1200), (timer) async {
       if (!mounted) {
         timer.cancel();
         return;
       }
+      if (polling) return;
+      polling = true;
       final auth = context.read<AuthState>();
       try {
         final poll = await auth.pollStepUpPush(challengeId);
-        if (!mounted) return;
+        if (!mounted || !timer.isActive || challengeId != _activeChallengeId) return;
 
         final status = poll['status']?.toString();
         if (status == 'approved') {
@@ -238,24 +248,39 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
           final token = poll['stepup_token']?.toString();
           if (token != null && token.isNotEmpty) {
             Navigator.of(context).pop(token);
+          } else {
+            setState(() {
+              _activeChallengeId = null;
+              _state = _StepState.selection;
+              _error = context.stringsRead.stepUpRequestExpired;
+            });
           }
         } else if (status == 'denied') {
           _stopTimers();
           setState(() {
+            _activeChallengeId = null;
+            _state = _StepState.selection;
             _error = context.stringsRead.stepUpRequestDenied;
           });
         } else if (status == 'cancelled') {
           _stopTimers();
           setState(() {
+            _activeChallengeId = null;
             _state = _StepState.selection;
           });
         } else if (status == 'expired') {
           _stopTimers();
           setState(() {
+            _activeChallengeId = null;
+            _state = _StepState.selection;
             _error = context.stringsRead.stepUpRequestExpired;
           });
         }
-      } catch (_) {}
+      } catch (_) {
+        // A transient transport failure still has a bounded countdown.
+      } finally {
+        polling = false;
+      }
     });
   }
 
@@ -314,10 +339,9 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
         auth = context.read<AuthState>();
       } catch (_) {}
 
-      final token = (auth != null && auth.api != null)
-          ? await auth.verifyStepUp(passkey: true)
-          : 'mock_stepup_token';
-      if (mounted) {
+      if (auth == null || auth.api == null) throw StateError(s.networkError);
+      final token = await auth.verifyStepUp(passkey: true);
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
         Navigator.of(context).pop(token);
       }
     } catch (e) {
@@ -331,8 +355,9 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
   }
 
   Future<void> _submitTotp() async {
+    if (_isSubmittingTotp) return;
     final code = _totpController.text.trim();
-    if (code.isEmpty || code.length != 6) {
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(code)) {
       setState(() {
         _error = context.stringsRead.stepUpCodePlaceholder;
       });
@@ -350,10 +375,9 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
     } catch (_) {}
 
     try {
-      final token = (auth != null && auth.api != null)
-          ? await auth.verifyStepUp(totpCode: code)
-          : 'mock_stepup_token';
-      if (mounted) {
+      if (auth == null || auth.api == null) throw StateError(context.stringsRead.networkError);
+      final token = await auth.verifyStepUp(totpCode: code);
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
         Navigator.of(context).pop(token);
       }
     } catch (e) {
@@ -469,7 +493,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
           children: [
             const Icon(Icons.phonelink_ring, size: 16, color: Color(0xFF38BDF8)),
             const SizedBox(width: 6),
-            Text(
+            Expanded(child: Text(
               s.stepUpDevicesHeader,
               style: const TextStyle(
                 color: Color(0xFFCBD5E1),
@@ -477,7 +501,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
                 fontWeight: FontWeight.bold,
                 letterSpacing: 0.5,
               ),
-            ),
+            )),
           ],
         ),
         const SizedBox(height: 8),
@@ -496,16 +520,8 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
             ),
           )
         else
-          ListView.separated(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            itemCount: _devices.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 6),
-            itemBuilder: (ctx, i) {
-              final dev = _devices[i];
-              return _buildDeviceTile(dev, s);
-            },
-          ),
+          for (final dev in _devices)
+            Padding(padding: const EdgeInsets.only(bottom: 6), child: _buildDeviceTile(dev, s)),
 
         const SizedBox(height: 16),
 
@@ -514,7 +530,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
           children: [
             const Icon(Icons.lock_clock, size: 16, color: Color(0xFFF59E0B)),
             const SizedBox(width: 6),
-            Text(
+            Expanded(child: Text(
               s.stepUpQuickHeader,
               style: const TextStyle(
                 color: Color(0xFFCBD5E1),
@@ -522,7 +538,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
                 fontWeight: FontWeight.bold,
                 letterSpacing: 0.5,
               ),
-            ),
+            )),
           ],
         ),
         const SizedBox(height: 8),
@@ -726,7 +742,7 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
 
   Widget _buildPushWaitingView(AppStrings s) {
     final devName = _targetDevice?['name']?.toString() ?? 'Устройство';
-    final progress = _secondsLeft / 60.0;
+    final progress = _secondsLeft / _lifetime;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.center,
@@ -774,10 +790,13 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
         ),
         const SizedBox(height: 10),
 
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          spacing: 8,
+          runSpacing: 4,
           children: [
             Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
                 const SizedBox(
                   width: 12,
@@ -785,10 +804,10 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
                   child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF38BDF8)),
                 ),
                 const SizedBox(width: 8),
-                Text(
+                Flexible(child: Text(
                   s.stepUpWaitingConfirmation,
                   style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                ),
+                )),
               ],
             ),
             Text(
@@ -864,9 +883,10 @@ class _StepUpVerificationDialogState extends State<StepUpVerificationDialog> {
           runSpacing: 8,
           children: [
             TextButton(
-              onPressed: () {
+              onPressed: _isSubmittingTotp ? null : () {
                 setState(() {
                   _error = null;
+                  _totpController.clear();
                   _state = _StepState.selection;
                 });
               },

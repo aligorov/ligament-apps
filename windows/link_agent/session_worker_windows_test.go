@@ -3,9 +3,14 @@
 package linkagent
 
 import (
+	"context"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestConsoleSessionMismatch15sTimeout(t *testing.T) {
@@ -140,5 +145,111 @@ func TestRemoteSessionProbeTracksProtocolChanges(t *testing.T) {
 	}
 	if p.consoleMismatchSince.IsZero() {
 		t.Fatal("return to console did not re-enable console mismatch tracking")
+	}
+}
+
+// The helper is an ordinary child process in the current test session. Its
+// pipe EOF models the bridge's terminal receive error, without a desktop GUI.
+func TestWorkerCloseChild(t *testing.T) {
+	args := os.Args
+	if len(args) < 3 || args[len(args)-3] != "--worker-close-child" {
+		return
+	}
+	name, err := windows.UTF16PtrFromString(args[len(args)-2])
+	if err != nil {
+		os.Exit(2)
+	}
+	pipe, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
+		windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		os.Exit(3)
+	}
+	if args[len(args)-1] == "hung" {
+		time.Sleep(15 * time.Second)
+		os.Exit(4)
+	}
+	var frame [1]byte
+	var read uint32
+	if err := windows.ReadFile(pipe, frame[:], &read, nil); err == nil {
+		os.Exit(5)
+	}
+	_ = windows.CloseHandle(pipe)
+	// Model the asynchronous display thread finishing its wake request.
+	time.Sleep(250 * time.Millisecond)
+	os.Exit(0)
+}
+
+func TestWindowsWorkerCloseAllowsRestoreAndBoundsHungChild(t *testing.T) {
+	for _, mode := range []string{"restore", "hung"} {
+		t.Run(mode, func(t *testing.T) {
+			pipeName, err := newLinkHostPipeName()
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, err := windows.UTF16PtrFromString(pipeName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pipe, err := windows.CreateNamedPipe(name, windows.PIPE_ACCESS_DUPLEX,
+				windows.PIPE_TYPE_MESSAGE|windows.PIPE_READMODE_MESSAGE|windows.PIPE_NOWAIT,
+				1, 1024, 1024, 0, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker := &windowsSessionWorkerProcess{pipe: pipe}
+			t.Cleanup(func() { _ = worker.Close() })
+			job, err := windows.CreateJobObject(nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker.job = job
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(executable, "-test.run=^TestWorkerCloseChild$", "--", "--worker-close-child", pipeName, mode)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cmd.Process.Kill() })
+			process, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|
+				windows.PROCESS_SET_QUOTA, false, uint32(cmd.Process.Pid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker.process = process
+			if err := windows.AssignProcessToJobObject(job, process); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := worker.acceptChild(ctx, uint32(cmd.Process.Pid)); err != nil {
+				t.Fatal(err)
+			}
+			started := time.Now()
+			if err := worker.Close(); err != nil {
+				t.Fatal(err)
+			}
+			elapsed := time.Since(started)
+			err = cmd.Wait()
+			if mode == "restore" {
+				if err != nil {
+					t.Fatalf("graceful child was killed before restore: %v", err)
+				}
+				if elapsed < 200*time.Millisecond {
+					t.Fatalf("Close returned before simulated restore: %v", elapsed)
+				}
+			} else {
+				if err == nil || cmd.ProcessState.ExitCode() != 1 {
+					t.Fatalf("hung child must be terminated with code 1: state=%v err=%v", cmd.ProcessState, err)
+				}
+				if elapsed < 4500*time.Millisecond || elapsed > 10*time.Second {
+					t.Fatalf("hung child exceeded bounded shutdown: %v", elapsed)
+				}
+			}
+			if err := worker.Close(); err != nil {
+				t.Fatalf("second Close: %v", err)
+			}
+		})
 	}
 }

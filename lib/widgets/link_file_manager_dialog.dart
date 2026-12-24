@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:path_provider/path_provider.dart';
 import '../i18n/app_strings.dart';
 import '../services/link_windows_security.dart';
 
@@ -107,6 +108,8 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
   List<FsEntry> _localEntries = [];
   FsEntry? _selectedLocalEntry;
   bool _isLoadingLocal = false;
+  String? _localError;
+  String _localRequestPath = '';
   List<String> _localDrives = [];
 
   // Удалённая файловая система
@@ -122,7 +125,8 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
   StreamSubscription<Map<String, dynamic>>? _fsSub;
   Timer? _remoteRequestTimeoutTimer;
   int _reqCounter = 0;
-  final Map<String, Completer<Map<String, dynamic>>> _pendingRequests = {};
+  String? _listRequestId;
+  String _remoteRequestPath = '';
 
   final DateFormat _dateFormat = DateFormat('yyyy-MM-dd HH:mm');
 
@@ -142,12 +146,6 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
     widget.transferStateListenable?.removeListener(_onTransferStateChanged);
     _remoteRequestTimeoutTimer?.cancel();
     _fsSub?.cancel();
-    for (final completer in _pendingRequests.values) {
-      if (!completer.isCompleted) {
-        completer.completeError('disposed');
-      }
-    }
-    _pendingRequests.clear();
     super.dispose();
   }
 
@@ -166,20 +164,18 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
   }
 
   void _handleFsMessage(Map<String, dynamic> msg) {
-    _remoteRequestTimeoutTimer?.cancel();
     final reqId = (msg['req_id'] ?? msg['request_id'])?.toString();
-    if (reqId != null && _pendingRequests.containsKey(reqId)) {
-      _pendingRequests.remove(reqId)?.complete(msg);
-    }
-
     final type = msg['type']?.toString();
     if (type == 'fs_list_ack') {
+      if (_listRequestId == null || (reqId != null && reqId != _listRequestId)) return;
+      _remoteRequestTimeoutTimer?.cancel();
       final err = msg['error']?.toString();
-      if (err != null) {
+      if (err != null || msg['ok'] == false) {
+        _listRequestId = null;
         if (mounted) {
           setState(() {
             _isLoadingRemote = false;
-            _remoteError = err;
+            _remoteError = err ?? 'Ошибка чтения папки';
           });
         }
         return;
@@ -196,6 +192,11 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
       final page = msg['page'] as int?;
       final totalPages = msg['total_pages'] as int?;
       final isFinal = msg['is_final'] == true || totalPages == null;
+      if (isFinal) {
+        _listRequestId = null;
+      } else {
+        _watchRemoteList();
+      }
 
       final entries = rawEntries
           .whereType<Map<String, dynamic>>()
@@ -220,12 +221,16 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
       final action = msg['action']?.toString();
       final ok = msg['ok'] == true;
       if (ok) {
-        _requestRemoteList(_remotePath);
+        _requestRemoteList(_remoteRequestPath);
       } else {
         final err = msg['error']?.toString() ?? 'action failed';
         if (mounted) {
+          final strings = context.stringsRead;
+          final message = err == 'folder_exists'
+              ? (strings.isRu ? 'Папка уже существует' : 'Folder already exists')
+              : (strings.isRu ? 'Ошибка $action: $err' : '$action failed: $err');
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Ошибка $action: $err')),
+            SnackBar(content: Text(message)),
           );
         }
       }
@@ -242,6 +247,9 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
             (_localDrives.isNotEmpty ? _localDrives.first : r'C:\');
       } else if (!kIsWeb && (Platform.isMacOS || Platform.isLinux)) {
         startPath = Platform.environment['HOME'] ?? '/';
+        _localDrives = ['/'];
+      } else if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+        startPath = (await getApplicationDocumentsDirectory()).path;
       } else {
         startPath = '/';
       }
@@ -254,7 +262,10 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
   }
 
   Future<void> _loadLocalDirectory(String dirPath) async {
+    if (!mounted) return;
     setState(() {
+      _localRequestPath = dirPath;
+      _localError = null;
       _isLoadingLocal = true;
       _selectedLocalEntry = null;
     });
@@ -262,10 +273,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
     try {
       final dir = Directory(dirPath);
       final exists = await dir.exists();
-      if (!exists) {
-        if (mounted) setState(() => _isLoadingLocal = false);
-        return;
-      }
+      if (!exists) throw FileSystemException('Папка недоступна',dirPath);
 
       final list = await dir.list().toList();
       final entries = <FsEntry>[];
@@ -304,36 +312,42 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
         return a.name.toLowerCase().compareTo(b.name.toLowerCase());
       });
 
-      if (mounted) {
+      if (mounted && _localRequestPath == dirPath) {
         setState(() {
           _localPath = dir.path;
+          _localError = null;
           _localEntries = entries;
           _isLoadingLocal = false;
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _isLoadingLocal = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Ошибка чтения локальной папки: $e')),
-        );
+      if (mounted && _localRequestPath == dirPath) {
+        setState(() {
+          _isLoadingLocal = false;
+          _localError = 'Ошибка чтения локальной папки: $e';
+        });
       }
     }
   }
 
   void _requestRemoteList(String path) {
+    if (!mounted) return;
     _remoteRequestTimeoutTimer?.cancel();
     setState(() {
+      _selectedRemoteEntry = null;
+      _remoteRequestPath = path;
       _isLoadingRemote = true;
       _remoteError = null;
     });
     final reqId = 'req_${++_reqCounter}_${DateTime.now().millisecondsSinceEpoch}';
+    _listRequestId = reqId;
     final sent = widget.sendDataMessage({
       'type': 'fs_list',
       'path': path,
       'req_id': reqId,
     });
     if (!sent) {
+      _listRequestId = null;
       if (mounted) {
         setState(() {
           _isLoadingRemote = false;
@@ -342,10 +356,15 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
       }
       return;
     }
-    // Таймаут на случай непредвиденной сетевой задержки или недоступности
+    if (_listRequestId == reqId) _watchRemoteList();
+  }
+
+  void _watchRemoteList() {
+    _remoteRequestTimeoutTimer?.cancel();
     _remoteRequestTimeoutTimer = Timer(const Duration(seconds: 8), () {
       if (mounted && _isLoadingRemote) {
         setState(() {
+          _listRequestId = null;
           _isLoadingRemote = false;
           _remoteError = 'Таймаут получения списка файлов с удалённого хоста (8 сек)';
         });
@@ -367,17 +386,20 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
     }
   }
 
-  Future<void> _createLocalFolder() async {
+  Future<void> _createFolder({required bool remote}) async {
     final strings = context.stringsRead;
-    final ctrl = TextEditingController();
+    final parent = remote ? _remotePath : _localPath;
+    var value = '';
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(strings.fileManagerNewFolder),
+        title: Text(remote
+            ? '${strings.fileManagerNewFolder} (${strings.fileManagerRemote})'
+            : strings.fileManagerNewFolder),
         content: TextField(
-          controller: ctrl,
           autofocus: true,
-          decoration: const InputDecoration(hintText: 'Folder name'),
+          onChanged: (text) => value = text.trim(),
+          decoration: InputDecoration(hintText: strings.isRu ? 'Имя папки' : 'Folder name'),
         ),
         actions: [
           TextButton(
@@ -385,64 +407,57 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
             child: Text(strings.isRu ? 'Отмена' : 'Cancel'),
           ),
           ElevatedButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            onPressed: () => Navigator.of(ctx).pop(value),
             child: Text(strings.isRu ? 'Создать' : 'Create'),
           ),
         ],
       ),
     );
-
-    if (name != null && name.isNotEmpty) {
-      final sep = Platform.pathSeparator;
-      final newPath = '$_localPath$sep$name';
-      try {
-        await Directory(newPath).create();
-        await _loadLocalDirectory(_localPath);
-      } catch (e) {
+    if (!mounted || name == null || name.isEmpty) return;
+    if (name == '.' || name == '..' || name.contains(RegExp(r'[/\\]'))) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(
+          strings.isRu ? 'Укажите имя одной папки' : 'Enter a single folder name')));
+      return;
+    }
+    if (remote) {
+      _sendRemoteAction('fs_mkdir',parent,name:name);
+      return;
+    }
+    try {
+      final folder = Directory('$parent${Platform.pathSeparator}$name');
+      if (await folder.exists()) {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Ошибка создания папки: $e')),
-          );
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(strings.isRu ? 'Папка уже существует' : 'Folder already exists'),
+          ));
         }
+        return;
+      }
+      await folder.create();
+      await _loadLocalDirectory(parent);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка создания папки: $e')),
+        );
       }
     }
   }
 
-  Future<void> _createRemoteFolder() async {
-    final strings = context.stringsRead;
-    final ctrl = TextEditingController();
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('${strings.fileManagerNewFolder} (Remote)'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: 'Folder name'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text(strings.isRu ? 'Отмена' : 'Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-            child: Text(strings.isRu ? 'Создать' : 'Create'),
-          ),
-        ],
-      ),
-    );
-
-    if (name != null && name.isNotEmpty) {
-      final isWin = _remotePath.contains('\\') || _remotePath.contains(':');
-      final sep = isWin ? '\\' : '/';
-      final newPath = _remotePath.endsWith(sep) ? '$_remotePath$name' : '$_remotePath$sep$name';
-      final reqId = 'req_${++_reqCounter}';
-      widget.sendDataMessage({
-        'type': 'fs_mkdir',
-        'path': newPath,
-        'req_id': reqId,
-      });
+  void _sendRemoteAction(String type,String path,{String? name}) {
+    if (!mounted) return;
+    final sent=widget.sendDataMessage({
+      'type': type,
+      'path': path,
+      if(name!=null)'name':name,
+      'req_id':'req_${++_reqCounter}_${DateTime.now().millisecondsSinceEpoch}',
+    });
+    if(!sent){
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(context.stringsRead.isRu
+            ? 'Команда не отправлена. Проверьте доступ к файлам и соединение.'
+            : 'Command not sent. Check file access and connection.'),
+      ));
     }
   }
 
@@ -470,14 +485,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
       ),
     );
 
-    if (confirmed == true) {
-      final reqId = 'req_${++_reqCounter}';
-      widget.sendDataMessage({
-        'type': 'fs_delete',
-        'path': entry.path,
-        'req_id': reqId,
-      });
-    }
+    if (confirmed == true) _sendRemoteAction('fs_delete',entry.path);
   }
 
   String _formatBytes(int bytes) {
@@ -496,8 +504,12 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
     final strings = context.stringsRead;
     final isDark = theme.brightness == Brightness.dark;
 
+    final stacked = MediaQuery.sizeOf(context).width < 700;
+    final compact = stacked || MediaQuery.sizeOf(context).height < 530;
     return Dialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      insetPadding: compact
+          ? const EdgeInsets.all(8)
+          : const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
       backgroundColor: isDark ? const Color(0xFF0F172A) : Colors.white,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: SizedBox(
@@ -507,7 +519,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
           children: [
             // Заголовок
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              padding: EdgeInsets.symmetric(horizontal: 12, vertical: compact ? 0 : 12),
               decoration: BoxDecoration(
                 color: isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9),
                 borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
@@ -521,16 +533,15 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                 children: [
                   const Icon(Icons.folder_shared, color: Color(0xFF38BDF8), size: 22),
                   const SizedBox(width: 10),
-                  Text(
-                    strings.fileManagerTitle,
+                  Expanded(child: Text(
+                    strings.fileManagerTitle, overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.bold,
                       color: isDark ? Colors.white : Colors.black87,
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Container(
+                  )),
+                  if (!stacked) Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                     decoration: BoxDecoration(
                       color: const Color(0xFF0284C7).withValues(alpha: 0.2),
@@ -546,7 +557,6 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                       ),
                     ),
                   ),
-                  const Spacer(),
                   IconButton(
                     icon: const Icon(Icons.close, size: 20),
                     tooltip: strings.isRu ? 'Закрыть' : 'Close',
@@ -558,7 +568,8 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
 
             // Основная двухпанельная область
             Expanded(
-              child: Row(
+              child: Flex(
+                direction: stacked ? Axis.vertical : Axis.horizontal,
                 children: [
                   // Левая панель: Локальный ПК
                   Expanded(
@@ -572,8 +583,9 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                       isLoading: _isLoadingLocal,
                       drives: _localDrives,
                       onNavigateUp: _navigateLocalUp,
-                      onRefresh: () => _loadLocalDirectory(_localPath),
-                      onCreateFolder: _createLocalFolder,
+                      errorMessage: _localError,
+                      onRefresh: () => _loadLocalDirectory(_localRequestPath),
+                      onCreateFolder: () => _createFolder(remote:false),
                       onSelectEntry: (entry) {
                         setState(() => _selectedLocalEntry = entry);
                       },
@@ -587,7 +599,8 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
 
                   // Центральная панель действий (Отправить / Скачать)
                   Container(
-                    width: 72,
+                    width: stacked ? null : 72,
+                    height: stacked ? 56 : null,
                     decoration: BoxDecoration(
                       color: isDark ? const Color(0xFF1E293B) : const Color(0xFFF8FAFC),
                       border: Border.symmetric(
@@ -621,8 +634,8 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                       drives: _remoteDrives,
                       errorMessage: _remoteError,
                       onNavigateUp: _navigateRemoteUp,
-                      onRefresh: () => _requestRemoteList(_remotePath),
-                      onCreateFolder: _createRemoteFolder,
+                      onRefresh: () => _requestRemoteList(_remoteRequestPath),
+                      onCreateFolder: () => _createFolder(remote:true),
                       onDeleteEntry: _selectedRemoteEntry != null
                           ? () => _deleteRemoteEntry(_selectedRemoteEntry!)
                           : null,
@@ -709,7 +722,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                 tooltip: strings.fileManagerNewFolder,
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                onPressed: onCreateFolder,
+                onPressed: isLoading || errorMessage != null || path.isEmpty ? null : onCreateFolder,
               ),
               if (onDeleteEntry != null)
                 IconButton(
@@ -747,6 +760,10 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
               ),
               if (drives.isNotEmpty) ...[
                 const SizedBox(width: 6),
+                Flexible(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(children: [
                 for (final d in drives)
                   Padding(
                     padding: const EdgeInsets.only(left: 4),
@@ -784,6 +801,9 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                       ),
                     ),
                   ),
+                    ]),
+                  ),
+                ),
               ],
             ],
           ),
@@ -957,7 +977,11 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
   }
 
   Widget _buildTransferButtons(bool isDark, AppStrings strings, bool isBusy) {
-    return Column(
+    final ready = !isBusy && !_isLoadingLocal && !_isLoadingRemote &&
+        _localError == null && _remoteError == null;
+    final stacked = MediaQuery.sizeOf(context).width < 700;
+    return Flex(
+      direction: stacked ? Axis.horizontal : Axis.vertical,
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
         Tooltip(
@@ -971,7 +995,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
               disabledBackgroundColor:
                   isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1),
             ),
-            onPressed: (!isBusy &&
+            onPressed: (ready &&
                     _selectedLocalEntry != null &&
                     !_selectedLocalEntry!.isDir &&
                     _remotePath.isNotEmpty)
@@ -980,10 +1004,10 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                     widget.onUploadFile(file, _remotePath);
                   }
                 : null,
-            child: const Icon(Icons.arrow_forward, size: 20),
+            child: Icon(stacked ? Icons.arrow_downward : Icons.arrow_forward, size: 20),
           ),
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 20, width: 20),
         Tooltip(
           message: strings.fileManagerDownload,
           child: ElevatedButton(
@@ -995,7 +1019,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
               disabledBackgroundColor:
                   isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1),
             ),
-            onPressed: (!isBusy &&
+            onPressed: (ready &&
                     _selectedRemoteEntry != null &&
                     !_selectedRemoteEntry!.isDir &&
                     _localPath.isNotEmpty)
@@ -1006,7 +1030,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                     );
                   }
                 : null,
-            child: const Icon(Icons.arrow_back, size: 20),
+            child: Icon(stacked ? Icons.arrow_upward : Icons.arrow_back, size: 20),
           ),
         ),
       ],
@@ -1090,7 +1114,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                     color: Color(0xFF0284C7),
                   ),
                 ),
-                if (widget.onCancelTransfer != null) ...[
+                if (widget.onCancelTransfer != null && transfer.status != 'waiting_ack') ...[
                   const SizedBox(width: 10),
                   InkWell(
                     onTap: widget.onCancelTransfer,
@@ -1154,7 +1178,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '✗ ${strings.isRu ? "Ошибка передачи файла" : "Transfer failed"}: ${transfer.filename}${transfer.errorMessage != null ? " (${transfer.errorMessage})" : ""}',
+                    transfer.status == 'cancelled' ? strings.consoleFileCancelled : '✗ ${strings.isRu ? "Ошибка передачи файла" : "Transfer failed"}: ${transfer.filename}${transfer.errorMessage != null ? " (${transfer.errorMessage})" : ""}',
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -1168,21 +1192,22 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
           ] else ...[
             Row(
               children: [
-                Text(
+                Expanded(child: Text(
                   _selectedLocalEntry != null
                       ? 'Local: ${_selectedLocalEntry!.name} (${_selectedLocalEntry!.isDir ? "Folder" : _formatBytes(_selectedLocalEntry!.size)})'
                       : 'Local: $_localPath',
                   style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
                   overflow: TextOverflow.ellipsis,
-                ),
-                const Spacer(),
-                Text(
+                )),
+                const SizedBox(width: 10),
+                Expanded(child: Text(
                   _selectedRemoteEntry != null
                       ? 'Remote: ${_selectedRemoteEntry!.name} (${_selectedRemoteEntry!.isDir ? "Folder" : _formatBytes(_selectedRemoteEntry!.size)})'
                       : 'Remote: $_remotePath',
                   style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
                   overflow: TextOverflow.ellipsis,
-                ),
+                  textAlign: TextAlign.end,
+                )),
               ],
             ),
           ],

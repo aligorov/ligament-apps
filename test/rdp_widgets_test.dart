@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:ligament_authenticator/api/client.dart';
 import 'package:ligament_authenticator/services/auth_state.dart';
 import 'package:ligament_authenticator/services/rdp_service.dart';
 import 'package:ligament_authenticator/screens/rdp_connect_dialog.dart';
@@ -271,10 +272,11 @@ void main() {
       final fakeAuth = _FakeLocalAuth();
       RdpMfaResult? result;
 
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (ctx) => ElevatedButton(
+      await tester.pumpWidget(harness(
+        Builder(
+          builder: (ctx) {
+            ctx.read<AuthState>().api = _StepUpApi();
+            return ElevatedButton(
               onPressed: () async {
                 result = await showRdpMfaDialog(
                   ctx,
@@ -283,8 +285,8 @@ void main() {
                 );
               },
               child: const Text('Открыть'),
-            ),
-          ),
+            );
+          },
         ),
       ));
 
@@ -299,7 +301,7 @@ void main() {
 
       expect(fakeAuth.authenticateCalled, isTrue);
       expect(result?.passkey, isTrue);
-      expect(result?.stepUpToken, isNotNull);
+      expect(result?.stepUpToken, 'verified-local');
     });
 
     testWidgets('RdpMfaDialog: позволяет ввести 6-значный TOTP код',
@@ -307,10 +309,11 @@ void main() {
       final fakeAuth = _FakeLocalAuth();
       RdpMfaResult? result;
 
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (ctx) => ElevatedButton(
+      await tester.pumpWidget(harness(
+        Builder(
+          builder: (ctx) {
+            ctx.read<AuthState>().api = _StepUpApi();
+            return ElevatedButton(
               onPressed: () async {
                 result = await showRdpMfaDialog(
                   ctx,
@@ -319,8 +322,8 @@ void main() {
                 );
               },
               child: const Text('Открыть'),
-            ),
-          ),
+            );
+          },
         ),
       ));
 
@@ -336,9 +339,26 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(fakeAuth.authenticateCalled, isFalse);
-      expect(result?.stepUpToken, isNotNull);
+      expect(result?.stepUpToken, 'verified-code');
     });
   });
+}
+
+class _StepUpApi extends ApiClient {
+  _StepUpApi() : super(baseUrl: 'https://rdp.test');
+
+  @override
+  Future<Map<String, dynamic>> getLinkStepUpOptions() async =>
+      {'has_passkey': true, 'has_totp': true};
+
+  @override
+  Future<Map<String, dynamic>> verifyLinkStepUp({
+    String? totpCode,
+    bool? passkey,
+  }) async {
+    if (passkey != true && totpCode != '654321') throw StateError('wrong code');
+    return {'ok': true, 'stepup_token': passkey == true ? 'verified-local' : 'verified-code'};
+  }
 }
 
 class _FakeLocalAuth {

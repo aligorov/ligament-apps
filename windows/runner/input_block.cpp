@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "link_display.h"
 
 namespace Gdiplus {
   using std::min;
@@ -248,32 +249,13 @@ void ExecuteSendMouse(const NativeInputTask& t) {
 }
 
 void ExecuteSendSas() {
-  HKEY hKey = nullptr;
-  DWORD originalVal = 0;
-  DWORD originalType = 0;
-  bool hadValue = false;
-
-  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
-    DWORD dataSize = sizeof(originalVal);
-    if (RegQueryValueExW(hKey, L"SoftwareSASGeneration", nullptr, &originalType, reinterpret_cast<BYTE*>(&originalVal), &dataSize) == ERROR_SUCCESS) {
-      hadValue = true;
-    }
-    DWORD val = 3;
-    RegSetValueExW(hKey, L"SoftwareSASGeneration", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
-  }
+  // Respect the machine's configured security policy. A shortcut must never
+  // edit it, including temporarily.
   HMODULE sas = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (sas) {
     auto send_sas = reinterpret_cast<void(WINAPI*)(BOOL)>(GetProcAddress(sas, "SendSAS"));
     if (send_sas) send_sas(FALSE);
     FreeLibrary(sas);
-  }
-  if (hKey) {
-    if (hadValue) {
-      RegSetValueExW(hKey, L"SoftwareSASGeneration", 0, originalType, reinterpret_cast<const BYTE*>(&originalVal), sizeof(originalVal));
-    } else {
-      RegDeleteValueW(hKey, L"SoftwareSASGeneration");
-    }
-    RegCloseKey(hKey);
   }
 }
 
@@ -290,6 +272,7 @@ void EnsureInputWorkerStarted() {
 void DesktopInputWorkerLoop() {
   EnsureProcessWindowStation();
   HDESK active_desk = nullptr;
+  EXECUTION_STATE execution_state = ES_CONTINUOUS;
   auto last_awake_tick = std::chrono::steady_clock::now() - std::chrono::seconds(30);
   auto last_desktop_check = std::chrono::steady_clock::now() - std::chrono::milliseconds(250);
 
@@ -314,15 +297,21 @@ void DesktopInputWorkerLoop() {
       AttachCurrentInputDesktop(&active_desk);
     }
 
-    if (g_keep_awake.load(std::memory_order_relaxed)) {
-      if (now - last_awake_tick >= std::chrono::seconds(15)) {
-        last_awake_tick = now;
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
-        INPUT keep_alive = {};
-        keep_alive.type = INPUT_MOUSE;
-        keep_alive.mi.dwFlags = MOUSEEVENTF_MOVE;
-        SendInput(1, &keep_alive, sizeof(INPUT));
-      }
+    const bool awake = g_keep_awake.load(std::memory_order_relaxed);
+    const bool display = awake && !LinkDisplayStandby();
+    const EXECUTION_STATE requested = ES_CONTINUOUS |
+        (awake ? ES_SYSTEM_REQUIRED : 0u) | (display ? ES_DISPLAY_REQUIRED : 0u);
+    // Continuous execution requests belong to the thread that made them.
+    // Clear the display request in standby and both requests at session end.
+    if (requested != execution_state && SetThreadExecutionState(requested)) {
+      execution_state = requested;
+    }
+    if (display && now - last_awake_tick >= std::chrono::seconds(15)) {
+      last_awake_tick = now;
+      INPUT keep_alive = {};
+      keep_alive.type = INPUT_MOUSE;
+      keep_alive.mi.dwFlags = MOUSEEVENTF_MOVE;
+      SendInput(1, &keep_alive, sizeof(INPUT));
     }
 
     if (!has_task) continue;
@@ -445,14 +434,20 @@ void EnsureThread() {
 
 } // namespace
 
+bool LinkInputBlocked() { return g_blocked.load(); }
+bool LinkConsoleAllowed() { return g_system_console_allowed.load() && g_keep_awake.load(); }
+
 extern "C" {
 
 __declspec(dllexport) int ligament_install_input_block(void) {
   __try {
+    if (LinkDisplayActive()) return -3;
     EnsureThread();
-    g_blocked.store(true, std::memory_order_relaxed);
-    return (g_kbd_hook != nullptr && g_mouse_hook != nullptr) ? 0 : -1;
+    const bool installed = g_kbd_hook != nullptr && g_mouse_hook != nullptr;
+    g_blocked.store(installed);
+    return installed ? 0 : -1;
   } __except (EXCEPTION_EXECUTE_HANDLER) {
+    g_blocked.store(false);
     return -2;
   }
 }

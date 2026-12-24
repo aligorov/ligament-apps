@@ -12,6 +12,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:intl/intl.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:web_socket_channel/io.dart';
@@ -19,6 +20,9 @@ import 'package:window_manager/window_manager.dart';
 
 import '../api/client.dart';
 import '../models/link_session_policy.dart';
+import '../models/link_display.dart';
+import '../services/link_display_controller.dart';
+import '../widgets/link_display_controls.dart';
 import '../widgets/remote_pointer_surface.dart';
 import '../widgets/step_up_auth_dialog.dart';
 import '../widgets/link_file_manager_dialog.dart';
@@ -228,6 +232,7 @@ class SupportOperatorScreen extends StatefulWidget {
   final bool isLink;
   final String? linkAgentId;
   final String? linkAccessMode;
+  final LinkDisplayMode initialDisplay;
 
   const SupportOperatorScreen({
     super.key,
@@ -239,6 +244,7 @@ class SupportOperatorScreen extends StatefulWidget {
     this.isLink = false,
     this.linkAgentId,
     this.linkAccessMode,
+    this.initialDisplay = LinkDisplayMode.normal,
   });
 
   @override
@@ -273,6 +279,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   final List<RTCIceCandidate> _pendingCandidates = [];
 
   late bool _isChatOnly;
+  bool _requestingScreen = false;
   String? _currentNumberMatch;
   String _statusKey = 'init';
   String? _statusArg;
@@ -283,6 +290,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   bool _isConnected = false;
   bool _frameReady = false;
   bool _isInputBlocked = false;
+  Timer? _blockConfirmation;
+  int _blockRequestId = 0;
+  bool? _requestedBlock;
+  LinkSessionPolicy? _linkPolicy;
+  late final LinkDisplayController _display;
   bool _isControlEnabled = true;
   MouseClickMode _mouseClickMode = MouseClickMode.left;
   double? _lastSentNormX;
@@ -310,14 +322,25 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   final StreamController<Map<String, dynamic>> _fsStreamController =
       StreamController<Map<String, dynamic>>.broadcast();
   String? _customDownloadDir;
+  String? _pendingDownloadId;
+  Timer? _downloadTimeout;
+  int _fileSequence = 0;
   bool _autoSyncClipboard = true; // Активный двусторонний буфер обмена по умолчанию
   String? _lastSentLocalClipboardText;
   String? _lastRemoteClipboardText;
   Timer? _clipboardWatcherTimer;
   Timer? _clipboardFetchTimer;
+  Timer? _manualClipboardRequest;
+  List<(KeyEvent, bool)>? _keysAfterPaste;
+  int _inputGeneration = 0;
+  bool _windowFocused = true;
+  bool _appActive = true;
 
   bool get _canSyncLocalClipboard =>
       _autoSyncClipboard &&
+      _windowFocused &&
+      _appActive &&
+      _clipboardIn &&
       _controlReady &&
       !_isCleanedUp &&
       !_isViewOnlySession;
@@ -347,7 +370,61 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       !_isViewOnlySession && _isControlEnabled && !_isDataChannelActive;
 
   /// Ввод разрешён только через живой DTLS DataChannel.
-  bool get _controlReady => _isControlEnabled && _isDataChannelActive;
+  bool get _controlReady => _isControlEnabled && _isDataChannelActive &&
+      (!widget.isLink || (_frameReady && _isConnected)) &&
+      !_isViewOnlySession && !_display.pauseInput && _screenSwitchTimer == null;
+
+  bool get _mobileLayout => !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  bool get _clipboardIn => !widget.isLink || _linkPolicy?.allowClipboardIn == true;
+  bool get _clipboardOut => !widget.isLink || _linkPolicy?.allowClipboardOut == true;
+  bool get _filesAllowed => !widget.isLink || _linkPolicy?.allowFileTransfer == true;
+  bool get _displayReady => _controlReady && _frameReady &&
+      !_isInputBlocked && _requestedBlock == null && !_display.visible;
+
+  void _startDisplayIfReady() {
+    if (_frameReady && _isConnected && _isDataChannelActive && !_isViewOnlySession &&
+        _dataChannel?.label == 'link-control-v1') {
+      _display.ready();
+    }
+  }
+
+  Future<int?> _decodedVideoFrames() async {
+    final pc = _peerConnection;
+    if (pc == null || !_frameReady) return null;
+    final reports = await pc.getStats();
+    if (!identical(pc, _peerConnection)) return null;
+    for (final report in reports) {
+      final info = report.values;
+      if (report.type == 'inbound-rtp' &&
+          (info['kind'] ?? info['mediaType']) == 'video') {
+        return int.tryParse('${info['framesDecoded']}');
+      }
+    }
+    return null;
+  }
+
+  Future<void> _chooseDisplay() async {
+    if (!_displayReady) return;
+    final selected = await chooseLinkDisplay(context,
+        permissions: _display.permissions, ru: context.stringsRead.isRu);
+    if (!mounted || _isCleanedUp || !_displayReady || selected == null) return;
+    _releaseAllPressedInputs();
+    _display.select(selected);
+  }
+
+  void _displayDisconnected() {
+    _releaseAllPressedInputs();
+    _clearScreenSwitch();
+    _manualClipboardRequest?.cancel();
+    _display.disconnect();
+    _isInputBlocked = false;
+    _requestedBlock = null;
+    _blockConfirmation?.cancel();
+    _blockConfirmation = null;
+  }
 
   /// Ш3: активна ошибка стадии с кнопкой «Повторить».
   bool get _stageRetryActive =>
@@ -533,6 +610,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   List<Map<String, dynamic>> _screens = [];
   String? _selectedScreenId;
+  String? _requestedScreenId;
+  Timer? _screenSwitchTimer;
   int _videoViewKeyEpoch = 0;
 
   void _refreshRemoteRenderer() {
@@ -577,8 +656,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   bool _isMobileToolbarVisible = true;
   bool _isMobileLandscapeLocked = false;
   Timer? _touchLongPressTimer;
-  Offset? _touchDownPosition;
-  int? _touchDownPointer;
+  PointerDownEvent? _pendingTouch;
+  final Set<int> _activeTouches = {};
 
   OperatorZoomMode _zoomMode = OperatorZoomMode.fit;
   double _zoomScale = 1.0;
@@ -586,8 +665,21 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   void _applyVideoZoom(double scale) {
     _zoomScale = scale.clamp(1.0, 8.0);
-    _videoTransform.value =
-        Matrix4.diagonal3Values(_zoomScale, _zoomScale, 1.0);
+    final box = _videoKey.currentContext?.findRenderObject() as RenderBox?;
+    final center = box?.size.center(Offset.zero) ?? Offset.zero;
+    // Keep the image centred even on a tall screen with large letterboxes.
+    _videoTransform.value = Matrix4.diagonal3Values(_zoomScale, _zoomScale, 1)
+      ..setTranslationRaw(center.dx * (1 - _zoomScale),
+          center.dy * (1 - _zoomScale), 0);
+  }
+
+  void _zoomToOriginal() {
+    _zoomMode = OperatorZoomMode.original;
+    final box = _videoKey.currentContext?.findRenderObject() as RenderBox?;
+    _applyVideoZoom(box == null || box.size.isEmpty
+        ? 1
+        : math.max(_remoteRenderer.videoWidth / box.size.width,
+            _remoteRenderer.videoHeight / box.size.height));
   }
 
   final FocusNode _keyboardFocus = FocusNode();
@@ -623,7 +715,6 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   Timer? _dataChannelPingTimer;
 
   final RemoteKeyboard _remoteKeyboard = RemoteKeyboard();
-  final Set<String> _pressedKeys = {};
 
   void _startLeaseRenewal() {
     _leaseTimer?.cancel();
@@ -687,7 +778,10 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     _trackStageTimer = null;
     if (_isCleanedUp) return;
     _trackStageTimer = Timer(_trackStageTimeout, () {
-      if (!mounted || _isCleanedUp || _frameReady || _isConnected) return;
+      if (!mounted || _isCleanedUp || _frameReady ||
+          _remoteRenderer.srcObject?.getVideoTracks().isNotEmpty == true) {
+        return;
+      }
       _setStatus('pc_no_track');
     });
   }
@@ -704,9 +798,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     if (_isCleanedUp) return;
     _firstFrameStageTimer = Timer(_firstFrameTimeout, () {
       if (!mounted || _isCleanedUp) return;
-      // Страховка от потери нативного события: размеры текстуры обновились —
-      // кадры реально идут, считаем кадр полученным.
-      if (_remoteRenderer.videoWidth > 0 && _remoteRenderer.videoHeight > 0) {
+      // Link must wait for the renderer. Dimensions alone can belong to
+      // the previous attempt or a stream that never produced a frame.
+      if (!widget.isLink && _remoteRenderer.videoWidth > 0 && _remoteRenderer.videoHeight > 0) {
         _markFrameReady();
         return;
       }
@@ -727,6 +821,14 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   /// A-22 (аудит 2026-10-10) / A4.2: безопасное освобождение всех зажатых кнопок мыши и клавиш
   void _releaseAllPressedInputs() {
+    _keysAfterPaste = null;
+    _inputGeneration++;
+    _pendingMouseMoveTimer?.cancel();
+    _pendingMouseMoveTimer = null;
+    _touchLongPressTimer?.cancel();
+    _pendingTouch = null;
+    _activeTouches.clear();
+    _clipboardFetchTimer?.cancel();
     final rx = _lastSentNormX ?? 0.5;
     final ry = _lastSentNormY ?? 0.5;
     final selectedRect = _currentSelectedScreenRect;
@@ -740,10 +842,6 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       });
     }
     _pointerDownButtons.clear();
-    for (final key in _pressedKeys.toList()) {
-      _sendDataMessage({'type': 'key_up', 'key': key});
-    }
-    _pressedKeys.clear();
     for (final message in _remoteKeyboard.releaseAll()) {
       _sendDataMessage(message);
     }
@@ -758,8 +856,12 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     return mode == 'view_only' || mode == 'view';
   }
 
-  bool get _canSendFiles =>
-      !_isViewOnlySession && _isDataChannelActive && !_isSendingFile;
+  bool get _canManageFiles =>
+      !_isViewOnlySession && _isDataChannelActive && _filesAllowed &&
+      !_display.pauseInput && !_isCleanedUp;
+
+  bool get _canSendFiles => _canManageFiles && !_isSendingFile &&
+      _pendingDownloadId == null && _activeIncomingDownloads.isEmpty;
 
   MediaStreamTrack? _remoteAudioTrack;
   bool _isAudioMuted = false;
@@ -787,6 +889,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   /// Ш3/A-20: сброс стадийной готовности при переподключении (§4.3).
   void _resetStageReadiness() {
+    _displayDisconnected();
     _isConnected = false;
     _frameReady = false;
     _cancelStageTimers();
@@ -809,6 +912,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         _statusArg = null;
       }
     });
+    _startDisplayIfReady();
   }
 
   /// Ш3: повтор зависшей стадии — повторный request_offer и перезапуск
@@ -937,6 +1041,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   Future<void> _restartLinkConnection() async {
     if (_linkRestarting || _isCleanedUp || _sessionTerminatedHandled) return;
+    _displayDisconnected();
     _linkRestarting = true;
     _linkAttemptGeneration++;
     final peer = _peerConnection;
@@ -1078,6 +1183,10 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
             'link-control-v1',
             RTCDataChannelInit()..ordered = true,
           );
+          if (!isCurrent()) {
+            await channel.close();
+            return;
+          }
           _setupDataChannel(channel);
         } catch (e) {
           _logConnection('operator.exception',
@@ -1296,6 +1405,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   final List<SupportChatMessage> _chatMessages = [];
   late final ValueNotifier<List<SupportChatMessage>> _chatMessagesNotifier;
   int _unreadChatCount = 0;
+  bool _chatOpen = false;
 
   Size? _previousWindowSize;
 
@@ -1400,22 +1510,52 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   @override
   void onWindowFocus() {
+    _windowFocused = true;
     _syncLocalClipboardNow();
   }
 
   @override
-  void onWindowBlur() {}
+  void onWindowBlur() {
+    _windowFocused = false;
+    if (!_isCleanedUp) _releaseAllPressedInputs();
+  }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appActive = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed) {
       _syncLocalClipboardNow();
+    } else if (!_isCleanedUp) {
+      _releaseAllPressedInputs();
+      if (state == AppLifecycleState.paused) _display.restore();
     }
   }
 
   @override
   void initState() {
     super.initState();
+    _display = LinkDisplayController(
+      mode: widget.isLink && !widget.isChatOnly &&
+              widget.sessionData['session_kind'] == 'console' && !_isViewOnlySession
+          ? widget.initialDisplay
+          : LinkDisplayMode.normal,
+      send: _sendDataMessage,
+      decodedFrames: _decodedVideoFrames,
+      audit: (report) => _recordServerFileAudit(
+        event: 'link.display',
+        result: report.phase.name,
+        detail: {
+          'command_id': report.id,
+          'mode': report.mode.name,
+          'phase': report.phase.name,
+          if (report.reason != null) 'reason': report.reason!.name,
+        },
+      ),
+    )..addListener(() {
+        if (!mounted || _isCleanedUp) return;
+        if (_display.pauseInput) _releaseAllPressedInputs();
+        setState(() {});
+      });
     WidgetsBinding.instance.addObserver(this);
     if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       windowManager.addListener(this);
@@ -1433,7 +1573,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       }
     }
     _loadChatHistory();
-    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    if (_mobileLayout) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     }
     if (_isChatOnly && !widget.isLink) {
@@ -1604,11 +1744,19 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
             _statusKey = consoleConnectionStatusKey(_isConnected, _frameReady);
             _statusArg = null;
           });
+          _startDisplayIfReady();
+          if (!_frameReady && _remoteRenderer.srcObject == null &&
+              _trackStageTimer == null) {
+            _startTrackStageTimer();
+          }
         } else if (state ==
             RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
+          setState(() => _isConnected = false);
+          _displayDisconnected();
           _schedulePcGraceTermination();
         } else if (state ==
             RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+          _displayDisconnected();
           if (!_linkRemoteDescriptionSet) {
             return;
           }
@@ -1621,6 +1769,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
           _schedulePcGraceTermination();
         } else if (state ==
             RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+          _displayDisconnected();
           if (!_linkRemoteDescriptionSet) {
             return;
           }
@@ -1750,6 +1899,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
             _statusArg = null;
           });
           if (!_frameReady) _startFirstFrameStageTimer();
+          _cancelTrackStageTimer();
           _sendDataMessage({'type': 'screen_list'});
         }
       };
@@ -1854,6 +2004,13 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       if (session['access_mode'] != null) {
         _effectiveAccessMode = session['access_mode']?.toString();
       }
+      if (_isViewOnlySession) _isControlEnabled = false;
+      _linkPolicy = LinkSessionPolicy.fromWire(session['dlp_settings']);
+      _display.configure(effectiveKind == 'console' && sosRequestId.isEmpty &&
+              !_isChatOnly && accessMode == 'control'
+          ? LinkDisplayPermissions.session(session, host: false)
+          : const LinkDisplayPermissions());
+      _startDisplayIfReady();
       _loadChatHistory();
 
       final confirmationRequired = session['confirmation_required'] == true;
@@ -2146,6 +2303,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
             return;
           }
           _linkRemoteDescriptionSet = true;
+          if (!_frameReady && _remoteRenderer.srcObject == null) {
+            _startTrackStageTimer();
+          }
           _logConnection('operator.host.answer',
               fields: {'result': 'applied', 'phase': 'set_remote'});
           _linkHostAnswerTimer?.cancel();
@@ -2463,11 +2623,13 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   }
 
   Future<void> _requestScreenAccess() async {
+    if (_requestingScreen || !_isChatOnly || _isCleanedUp) return;
+    _requestingScreen = true;
     _setStatus('requesting_access');
     final auth = context.read<AuthState>();
     try {
       final res = await auth.connectToSupportSession(widget.sessionId);
-      if (mounted) {
+      if (mounted && !_isCleanedUp) {
         setState(() {
           _isChatOnly = false;
           _currentNumberMatch = res['number_match']?.toString();
@@ -2478,7 +2640,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       _logConnection('operator.exception',
           error: e,
           fields: {'phase': 'request_screen_access', 'result': 'failed'});
-      if (mounted) {
+      if (mounted && !_isCleanedUp) {
         _setStatus('req_error', e.toString());
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -2487,6 +2649,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
           ),
         );
       }
+    } finally {
+      if (mounted && !_isCleanedUp) setState(() => _requestingScreen = false);
     }
   }
 
@@ -2695,6 +2859,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   void _setupDataChannel(RTCDataChannel channel) {
     final prevChannel = _dataChannel;
     if (prevChannel != null && !identical(prevChannel, channel)) {
+      _displayDisconnected();
       prevChannel.onDataChannelState = null;
       prevChannel.onMessage = null;
       try {
@@ -2708,6 +2873,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         return;
       }
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
+        _transportErrorBannerVisible = false;
+        _dataMessageErrorCount = 0;
+        _startDisplayIfReady();
         if (mounted) {
           setState(() {
             _currentNumberMatch = null;
@@ -2735,7 +2903,16 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         });
         _startClipboardWatcher();
         _syncLocalClipboardNow();
-      } else if (state == RTCDataChannelState.RTCDataChannelClosed) {
+      } else if (state == RTCDataChannelState.RTCDataChannelClosed ||
+          state == RTCDataChannelState.RTCDataChannelClosing) {
+        _displayDisconnected();
+        _transportErrorBannerVisible = widget.isLink && !_isViewOnlySession;
+        final transfer = _activeFileTransferNotifier.value;
+        if (transfer != null && transfer.isActive && !transfer.isOutgoing) {
+          _stopDownload(transfer.id, cancelled: false);
+        }
+        final ack = _currentFileAckCompleter;
+        if (ack != null && !ack.isCompleted) ack.complete(false);
         _clipboardWatcherTimer?.cancel();
         _clipboardWatcherTimer = null;
         _dataChannelPingTimer?.cancel();
@@ -2765,6 +2942,10 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       }
       try {
         final data = jsonDecode(msg.text) as Map<String, dynamic>;
+        if (data['type'] == 'display_state') {
+          if (channel.label == 'link-control-v1') _display.receive(data);
+          return;
+        }
         _logConnection('operator.data.inbound', fields: {
           'message_type': _debugMessageType(data['type']),
           'bytes': utf8.encode(msg.text).length,
@@ -2792,9 +2973,16 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       _pcGraceTimer = null;
       return;
     }
+    if (type == 'screen_switch_failed') {
+      if (data['screen_id']?.toString() == _requestedScreenId) {
+        _screenSwitchFailed();
+      }
+      return;
+    }
     if (type == 'screen_switched') {
       final swScreenId = data['screen_id']?.toString();
-      if (swScreenId != null && mounted) {
+      if (swScreenId != null && swScreenId.isNotEmpty && mounted) {
+        _clearScreenSwitch();
         setState(() {
           _selectedScreenId = swScreenId;
           _videoViewKeyEpoch++;
@@ -2808,6 +2996,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       final sel = data['selected_id']?.toString();
       final prevSelected = _selectedScreenId;
       if (mounted) {
+        if (sel != null && sel == _requestedScreenId) _clearScreenSwitch();
         setState(() {
           _screens = list.cast<Map<String, dynamic>>();
           _selectedScreenId = sel ??
@@ -2822,11 +3011,13 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       }
     } else if (type == 'input_error') {
       if (mounted) {
-        setState(() => _isInputBlocked = false);
+        final shortcut = data['reason'] == 'shortcut_unavailable';
+        final ru = context.stringsRead.isRu;
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(context.stringsRead.isRu
-              ? 'Windows отклонила удалённый ввод. Проверьте службу и доступ к рабочему столу.'
-              : 'Windows rejected remote input. Check the service and desktop access.'),
+          content: Text(shortcut
+              ? (ru ? 'Ctrl+Alt+Del недоступно в этом сеансе' : 'Ctrl+Alt+Del is unavailable in this session')
+              : (ru ? 'ПК отклонил удалённый ввод. Проверьте службу и доступ к рабочему столу.'
+                  : 'The PC rejected remote input. Check the service and desktop access.')),
         ));
       }
     } else if (type == 'clipboard_error') {
@@ -2838,11 +3029,24 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         ));
       }
     } else if (type == 'block_input_ack') {
-      final ack = data['blocked'] == true;
-      if (mounted) {
-        setState(() {
-          _isInputBlocked = ack;
-        });
+      final id = data['request_id'];
+      final expected = _requestedBlock;
+      // Previous hosts send no ID. Only accept the outstanding direction.
+      if (!mounted || expected == null || (id != null && id != _blockRequestId)) return;
+      final rejected = data['error'] != null;
+      if (!rejected && data['blocked'] != expected) return;
+      _blockConfirmation?.cancel();
+      setState(() {
+        _blockConfirmation = null;
+        if (!rejected) _isInputBlocked = expected;
+        _requestedBlock = rejected && !expected ? false : null;
+      });
+      if (rejected) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(context.stringsRead.isRu
+              ? 'ПК не подтвердил изменение блокировки ввода'
+              : 'The PC did not confirm the input lock change'),
+        ));
       }
     } else if (type == 'screen_lock_state') {
       // Игнорируем: консоль предоставляет прямой доступ к экрану
@@ -2886,11 +3090,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
           _chatMessagesNotifier.value = List.of(_chatMessages);
           if (mounted) {
             setState(() {
-              if (msg.sender != 'operator') {
+              if (msg.sender != 'operator' && !_chatOpen) {
                 _unreadChatCount++;
               }
             });
-            if (msg.sender != 'operator' && !widget.ownerMode) {
+            if (msg.sender != 'operator' && !widget.ownerMode && !_chatOpen) {
               context.read<AuthState>().alert.triggerChatNotification(
                     sender: msg.senderName,
                     message: msg.text,
@@ -2918,44 +3122,22 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       });
       final transferId = data['transfer_id']?.toString() ?? '';
       final ok = data['ok'] == true;
-      if (_currentSendingTransfer?.id == transferId &&
-          _currentFileAckCompleter != null &&
-          !_currentFileAckCompleter!.isCompleted) {
-        _currentFileAckCompleter!.complete(ok);
-      }
-      if (mounted) {
-        setState(() {
-          for (final t in _fileTransfers) {
-            if (t.id == transferId) {
-              t.status = ok ? 'completed' : 'error';
-              if (!ok) {
-                t.errorMessage = context.stringsRead.consoleFileTransferFailed;
-              }
-              break;
-            }
-          }
-        });
+      final transfer = _currentSendingTransfer;
+      final ack = _currentFileAckCompleter;
+      if (transfer?.id == transferId && !transfer!.isCancelled &&
+          (!ok || transfer.status == 'waiting_ack') &&
+          ack != null && !ack.isCompleted) {
+        ack.complete(ok);
       }
     } else if (type == 'file_reject') {
       final transferId = data['transfer_id']?.toString() ?? '';
-      final reason = data['reason']?.toString() ?? '';
+      final ack = _currentFileAckCompleter;
       if (_currentSendingTransfer?.id == transferId &&
-          _currentFileAckCompleter != null &&
-          !_currentFileAckCompleter!.isCompleted) {
-        _currentFileAckCompleter!.complete(false);
-      }
-      if (mounted) {
-        setState(() {
-          for (final t in _fileTransfers) {
-            if (t.id == transferId) {
-              t.status = 'error';
-              t.errorMessage = reason.isNotEmpty
-                  ? reason
-                  : context.stringsRead.consoleFileTransferFailed;
-              break;
-            }
-          }
-        });
+          ack != null && !ack.isCompleted) {
+        ack.complete(false);
+      } else if (_pendingDownloadId == transferId ||
+          _activeIncomingDownloads.containsKey(transferId)) {
+        _stopDownload(transferId, cancelled: false);
       }
     } else if (type == 'file_start') {
       _handleIncomingFileStart(data);
@@ -3110,6 +3292,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   }
 
   void _showOperatorChatModal() {
+    if (_chatOpen) return;
+    _chatOpen = true;
     setState(() {
       _unreadChatCount = 0;
     });
@@ -3353,6 +3537,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         );
       },
     ).whenComplete(() {
+      _chatOpen = false;
       historyPoller?.cancel();
       textController.dispose();
       scrollController.dispose();
@@ -3447,6 +3632,20 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   bool _sendDataMessage(Map<String, dynamic> msg) {
     final type = msg['type']?.toString() ?? '';
+    if ((_display.pauseInput || _isViewOnlySession) &&
+        const {'mouse_move', 'mouse_down', 'wheel', 'key_down', 'text_input',
+          'hotkey', 'clipboard_set', 'clipboard_get', 'reboot'}.contains(type)) {
+      return false;
+    }
+    if ((type == 'clipboard_set' && (!_clipboardIn || !_controlReady ||
+            msg['text'] is! String || (msg['text'] as String).length > LinkSessionPolicy.maxClipboardLength)) ||
+        (type == 'clipboard_get' && (!_clipboardOut || !_controlReady)) ||
+        (type == 'block_input' && msg['blocked'] == true &&
+          (_isViewOnlySession || _display.visible)) ||
+        ((type.startsWith('file_') || type.startsWith('fs_')) &&
+          (!_filesAllowed || _isViewOnlySession))) {
+      return false;
+    }
     // A-1: команды управления/буфера/файлов — только через DataChannel (DTLS);
     // сигнальный WS-фолбэк для них отключён (приёмник их не исполнит).
     final inputOnly = !_signalingSafeTypes.contains(type);
@@ -3688,10 +3887,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
             const Icon(Icons.keyboard_alt_outlined,
                 color: Color(0xFF38BDF8), size: 20),
             const SizedBox(width: 8),
-            Text(strings.textInputTitle,
-                style: const TextStyle(color: Colors.white, fontSize: 16)),
+            Expanded(child: Text(strings.textInputTitle,
+                style: const TextStyle(color: Colors.white, fontSize: 16))),
           ],
         ),
+        scrollable: true,
         content: SizedBox(
           width: 420,
           child: Column(
@@ -3823,7 +4023,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     }
     if (text.length > 4096) {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Maximum: 4096 UTF-16 characters')));
+          SnackBar(content: Text(context.stringsRead.isRu
+              ? 'Допустимо до 4096 единиц UTF-16'
+              : 'Maximum 4096 UTF-16 code units')));
       return;
     }
     if (!_sendDataMessage({'type': 'text_input', 'text': text})) return;
@@ -3849,9 +4051,35 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
           fields: {'reason': 'control_unavailable', 'result': 'blocked'});
       return;
     }
-    final next = !_isInputBlocked;
-    if (!_sendDataMessage({'type': 'block_input', 'blocked': next})) return;
-    setState(() => _isInputBlocked = next);
+    if (_blockConfirmation != null || _display.visible) return;
+    _requestInputBlock(!_isInputBlocked && _requestedBlock == null);
+  }
+
+  void _requestInputBlock(bool blocked) {
+    final id = ++_blockRequestId;
+    _blockConfirmation?.cancel();
+    _blockConfirmation = null;
+    _requestedBlock = blocked;
+    if (!_sendDataMessage({'type': 'block_input', 'blocked': blocked, 'request_id': id})) {
+      _requestedBlock = blocked ? null : false;
+      return;
+    }
+    setState(() {
+      _blockConfirmation = Timer(const Duration(seconds: 5), () {
+        if (!mounted || _isCleanedUp || _blockRequestId != id) return;
+        // A late acknowledgement of the original request must not lock
+        // the UI again or make displays available while the state is unknown.
+        setState(() {
+          _blockConfirmation = null;
+          _requestedBlock = false;
+        });
+        _sendDataMessage({'type': 'block_input', 'blocked': false, 'request_id': ++_blockRequestId});
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(context.stringsRead.isRu
+                ? 'ПК не подтвердил блокировку ввода. Запрошена разблокировка.'
+                : 'No input confirmation. Requested unblock.')));
+      });
+    });
   }
 
   void _sendHotkey(String action) {
@@ -3876,19 +4104,38 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     );
   }
 
+  void _clearScreenSwitch() {
+    _screenSwitchTimer?.cancel();
+    _screenSwitchTimer = null;
+    _requestedScreenId = null;
+  }
+
+  void _screenSwitchFailed() {
+    if (!mounted || _isCleanedUp || _requestedScreenId == null) return;
+    setState(_clearScreenSwitch);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(context.stringsRead.isRu
+          ? 'ПК не подтвердил переключение монитора. Обновите список экранов.'
+          : 'Monitor switch not confirmed. Refresh the display list.'),
+    ));
+  }
+
   void _switchScreen(String screenId) {
+    if (_screenSwitchTimer != null || _display.pauseInput) return;
     _logConnection('operator.action', fields: {
       'message_type': 'switch_screen',
       'operation': 'user_action',
       'result': 'requested',
       'screen_id': screenId,
     });
+    _releaseAllPressedInputs();
     setState(() {
-      _selectedScreenId = screenId;
-      _videoViewKeyEpoch++;
+      _requestedScreenId = screenId;
+      _screenSwitchTimer = Timer(const Duration(seconds: 25), _screenSwitchFailed);
     });
-    _refreshRemoteRenderer();
-    _sendDataMessage({'type': 'switch_screen', 'screen_id': screenId});
+    if (!_sendDataMessage({'type': 'switch_screen', 'screen_id': screenId})) {
+      _screenSwitchFailed();
+    }
   }
 
   void _sendLocalClipboardToRemote() async {
@@ -3898,8 +4145,20 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       'result': 'requested'
     });
     final strings = context.stringsRead;
+    if (!_controlReady || !_clipboardIn || LinkWindowsSecurity.isSensitiveClipboard()) return;
+    final generation = _inputGeneration;
     final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted || _isCleanedUp || !_controlReady || generation != _inputGeneration ||
+        LinkWindowsSecurity.isSensitiveClipboard()) {
+      return;
+    }
     final text = clip?.text ?? '';
+    if (text.length > LinkSessionPolicy.maxClipboardLength) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(strings.isRu
+          ? 'Текст буфера превышает лимит в 65 536 символов UTF-16'
+          : 'Clipboard text exceeds 65,536 UTF-16 code units')));
+      return;
+    }
     if (text.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -3908,8 +4167,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       }
       return;
     }
-    _lastSentLocalClipboardText = text;
     if (!_sendDataMessage({'type': 'clipboard_set', 'text': text})) return;
+    _lastSentLocalClipboardText = text;
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(strings.clipboardSentNotice(text.length))),
@@ -3923,12 +4182,24 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       'operation': 'user_action',
       'result': 'requested'
     });
-    _sendDataMessage({'type': 'clipboard_get'});
+    if (silent && !_autoSyncClipboard) return;
+    if (_sendDataMessage({'type': 'clipboard_get'}) && !silent) {
+      _manualClipboardRequest?.cancel();
+      _manualClipboardRequest = Timer(const Duration(seconds: 5), () {
+        _manualClipboardRequest = null;
+      });
+    }
   }
 
   void _handleIncomingRemoteClipboard(String text) {
-    if (text.isEmpty) return;
-    if (text == _lastSentLocalClipboardText || text == _lastRemoteClipboardText) {
+    final requested = _manualClipboardRequest?.isActive == true;
+    _manualClipboardRequest?.cancel();
+    if (!_windowFocused || !_appActive || !_clipboardOut || !_controlReady || _isCleanedUp ||
+        (!_autoSyncClipboard && !requested) ||
+        text.isEmpty || text.length > LinkSessionPolicy.maxClipboardLength) {
+      return;
+    }
+    if (!requested && (text == _lastSentLocalClipboardText || text == _lastRemoteClipboardText)) {
       return;
     }
     _lastRemoteClipboardText = text;
@@ -3949,39 +4220,80 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   void _syncLocalClipboardNow() {
     if (!_canSyncLocalClipboard) return;
     if (LinkWindowsSecurity.isSensitiveClipboard()) return;
+    final generation = _inputGeneration;
     Clipboard.getData(Clipboard.kTextPlain).then((clip) {
-      if (!_canSyncLocalClipboard) return;
+      if (!_canSyncLocalClipboard || generation != _inputGeneration) return;
       if (LinkWindowsSecurity.isSensitiveClipboard()) return;
       final text = clip?.text;
       if (text != null &&
           text.isNotEmpty &&
           text != _lastRemoteClipboardText &&
-          text != _lastSentLocalClipboardText) {
+          text != _lastSentLocalClipboardText &&
+          _sendDataMessage({'type': 'clipboard_set', 'text': text})) {
         _lastSentLocalClipboardText = text;
-        _sendDataMessage({'type': 'clipboard_set', 'text': text});
       }
     }).catchError((_) {});
   }
 
-  void _handlePasteKeyAhead(Map<String, dynamic> keyMsg) {
-    if (!_canSyncLocalClipboard) {
-      _sendDataMessage(keyMsg);
+  void _forwardKey(KeyEvent event, bool shortcut) {
+    // Preserve both V and the modifier until any clipboard read completes.
+    // Focus loss discards queued keys before releasing the sent ones.
+    final waiting = _keysAfterPaste;
+    if (waiting != null) {
+      waiting.add((event, shortcut));
       return;
     }
-    Clipboard.getData(Clipboard.kTextPlain).then((clip) {
-      final text = clip?.text;
-      if (text != null &&
-          text.isNotEmpty &&
-          text != _lastRemoteClipboardText &&
-          text != _lastSentLocalClipboardText &&
-          !LinkWindowsSecurity.isSensitiveClipboard()) {
-        _lastSentLocalClipboardText = text;
-        _sendDataMessage({'type': 'clipboard_set', 'text': text});
+    // A menu can consume key down, then restore focus before key up.
+    // Only repeat or release keys sent from this view (including after paste).
+    if (event is! KeyDownEvent &&
+        !_remoteKeyboard.isPressed(event.physicalKey)) {
+      return;
+    }
+    final pressed = event is KeyDownEvent || event is KeyRepeatEvent;
+    if (shortcut && pressed && event.logicalKey == LogicalKeyboardKey.keyV &&
+        _canSyncLocalClipboard) {
+      unawaited(_pasteAndResume(event));
+      return;
+    }
+    _sendDataMessage(_remoteKeyboard.message(event));
+    if (shortcut && pressed && event.logicalKey == LogicalKeyboardKey.keyC) {
+      _clipboardFetchTimer?.cancel();
+      _clipboardFetchTimer = Timer(const Duration(milliseconds: 120), () {
+        if (mounted && _controlReady) _requestRemoteClipboard(silent: true);
+      });
+    }
+  }
+
+  Future<void> _pasteAndResume(KeyEvent event) async {
+    final waiting = _keysAfterPaste = <(KeyEvent, bool)>[];
+    try {
+      if (LinkWindowsSecurity.isSensitiveClipboard()) return;
+      final clip = await Clipboard.getData(Clipboard.kTextPlain)
+          .timeout(const Duration(milliseconds: 650));
+      if (!identical(waiting, _keysAfterPaste) || !_canSyncLocalClipboard ||
+          LinkWindowsSecurity.isSensitiveClipboard()) {
+        return;
       }
-      _sendDataMessage(keyMsg);
-    }).catchError((_) {
-      _sendDataMessage(keyMsg);
-    });
+      final text = clip?.text;
+      if (text != null && text.length > LinkSessionPolicy.maxClipboardLength) return;
+      if (text != null && text.isNotEmpty && text != _lastRemoteClipboardText &&
+          text != _lastSentLocalClipboardText) {
+        if (!_sendDataMessage({'type': 'clipboard_set', 'text': text})) return;
+        _lastSentLocalClipboardText = text;
+      }
+      _sendDataMessage(_remoteKeyboard.message(event));
+    } catch (_) {
+      // Do not paste stale remote content after a failed clipboard read.
+    } finally {
+      if (identical(waiting, _keysAfterPaste)) {
+        _keysAfterPaste = null;
+        if (mounted && !_isCleanedUp && _controlReady) {
+          for (final (key, shortcut) in waiting) {
+            _forwardKey(key, shortcut);
+          }
+        }
+      }
+    }
   }
 
   void _startClipboardWatcher() {
@@ -3995,13 +4307,74 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   }
 
   void _startRemoteDownload(String remoteFilePath, String localDestDir) {
+    if (!_canSendFiles) return;
     _customDownloadDir = localDestDir;
-    final transferId = 'file_${DateTime.now().millisecondsSinceEpoch}';
-    _sendDataMessage({
+    final id = 'file_${DateTime.now().microsecondsSinceEpoch}_${++_fileSequence}';
+    _pendingDownloadId = id;
+    _activeFileTransferNotifier.value = LinkFileTransferState(
+      id: id,
+      filename: remoteFilePath.split(RegExp(r'[/\\]')).last,
+      totalSize: 0,
+      transferredBytes: 0,
+      progress: 0,
+      isOutgoing: false,
+      status: 'receiving',
+    );
+    if (!_sendDataMessage({
       'type': 'fs_download_start',
       'path': remoteFilePath,
-      'transfer_id': transferId,
+      'transfer_id': id,
+    })) {
+      _stopDownload(id, cancelled: false);
+      return;
+    }
+    _watchDownload(id);
+  }
+
+  void _watchDownload(String id) {
+    _downloadTimeout?.cancel();
+    _downloadTimeout = Timer(const Duration(seconds: 45), () {
+      _stopDownload(id, cancelled: false);
     });
+  }
+
+  Future<void> _discardDownload(_OperatorActiveDownload dl) async {
+    try {
+      await dl.sink.close();
+    } catch (_) {}
+    try {
+      await dl.partFile.delete();
+    } catch (_) {}
+  }
+
+  void _stopDownload(String id, {required bool cancelled}) {
+    final dl = _activeIncomingDownloads.remove(id);
+    if (dl == null && id != _pendingDownloadId) return;
+    _downloadTimeout?.cancel();
+    _pendingDownloadId = null;
+    _customDownloadDir = null;
+    if (dl != null) unawaited(_discardDownload(dl));
+    if (_isCleanedUp || !mounted) return;
+    final status = cancelled ? 'cancelled' : 'error';
+    if (cancelled) {
+      _sendDataMessage({'type': 'file_reject', 'transfer_id': id, 'reason': 'cancelled_by_operator'});
+    }
+    setState(() {
+      for (final transfer in _fileTransfers.where((t) => t.id == id)) {
+        transfer.status = status;
+      }
+    });
+    final current = _activeFileTransferNotifier.value;
+    if (current == null || current.id != id) return;
+    _activeFileTransferNotifier.value = LinkFileTransferState(
+      id: id,
+      filename: current.filename,
+      totalSize: current.totalSize,
+      transferredBytes: current.transferredBytes,
+      progress: current.progress,
+      isOutgoing: false,
+      status: status,
+    );
   }
 
   void _openFileManagerDialog() {
@@ -4019,7 +4392,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         },
         transferStateListenable: _activeFileTransferNotifier,
         onCancelTransfer: () {
-          if (_currentSendingTransfer != null) {
+          final current = _activeFileTransferNotifier.value;
+          if (current == null || !current.isActive) return;
+          if (!current.isOutgoing) {
+            _stopDownload(current.id, cancelled: true);
+          } else if (_currentSendingTransfer?.id == current.id) {
             _cancelActiveFileTransfer(_currentSendingTransfer!);
           }
         },
@@ -4032,9 +4409,16 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   void _cleanupResources() {
     _flushMouseLog();
     if (_isCleanedUp) return;
+    _blockConfirmation?.cancel();
+    _clearScreenSwitch();
+    _display.dispose();
     _isCleanedUp = true;
     _transferResetTimer?.cancel();
     _transferResetTimer = null;
+    _downloadTimeout?.cancel();
+    _currentSendingTransfer?.isCancelled = true;
+    final ack = _currentFileAckCompleter;
+    if (ack != null && !ack.isCompleted) ack.complete(false);
     _activeFileTransferNotifier.dispose();
     _linkAttemptGeneration++;
     _linkQueuedCandidates.clear();
@@ -4062,10 +4446,10 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     _clipboardWatcherTimer = null;
     _clipboardFetchTimer?.cancel();
     _clipboardFetchTimer = null;
+    _manualClipboardRequest?.cancel();
     _fsStreamController.close();
     for (final dl in _activeIncomingDownloads.values) {
-      unawaited(dl.sink.close().catchError((_) {}));
-      unawaited(dl.partFile.delete().catchError((_) => dl.partFile));
+      unawaited(_discardDownload(dl));
     }
     _activeIncomingDownloads.clear();
     if (widget.isLink) unawaited(_closeLinkSessionOnce(_linkCloseId));
@@ -4182,6 +4566,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       }
       final auth = context.read<AuthState>();
       final sessId = widget.sessionId;
+      _display.restore();
       final isOwner = widget.ownerMode ||
           widget.sessionData['owner'] == true ||
           widget.sessionData['session_kind'] == 'console' ||
@@ -4255,7 +4640,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     _pendingMouseMoveTimer = null;
     _touchLongPressTimer?.cancel();
     _touchLongPressTimer = null;
-    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    if (_mobileLayout) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     }
@@ -4335,7 +4720,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   }
 
   void _toggleMobileOrientationLock() {
-    if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) return;
+    if (!_mobileLayout) return;
     final next = !_isMobileLandscapeLocked;
     setState(() => _isMobileLandscapeLocked = next);
     if (next) {
@@ -4448,28 +4833,24 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
           as RenderRepaintBoundary?;
       if (boundary == null) return;
       final image = await boundary.toImage();
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      final ByteData? byteData;
+      try {
+        byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      } finally {
+        image.dispose();
+      }
       if (byteData == null) return;
       final bytes = byteData.buffer.asUint8List();
 
-      final String dirPath;
-      if (!kIsWeb && Platform.isWindows) {
-        final profile =
-            Platform.environment['USERPROFILE'] ?? 'C:\\Users\\Default';
-        dirPath = '$profile\\Downloads';
-      } else if (!kIsWeb && (Platform.isMacOS || Platform.isLinux)) {
-        final home = Platform.environment['HOME'] ?? '/tmp';
-        dirPath = '$home/Downloads';
-      } else {
-        dirPath = '/tmp';
-      }
-
-      final dir = Directory(dirPath);
+      final dir = _mobileLayout
+          ? await getApplicationDocumentsDirectory()
+          : await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory();
+      final dirPath = dir.path;
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
 
-      final timestamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
+      final timestamp = DateFormat('yyyyMMdd_HHmmss_SSS').format(DateTime.now());
       final pcName = widget.sessionData['device_name'] ?? 'remote';
       final safePcName =
           pcName.toString().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
@@ -4590,10 +4971,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
           children: [
             const Icon(Icons.analytics_outlined, color: Color(0xFF38BDF8)),
             const SizedBox(width: 8),
-            Text(strings.connectionStats,
-                style: const TextStyle(color: Colors.white, fontSize: 16)),
+            Expanded(child: Text(strings.connectionStats,
+                style: const TextStyle(color: Colors.white, fontSize: 16))),
           ],
         ),
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -4628,8 +5010,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   Widget _buildStatRow(String label, String value) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        spacing: 10,
         children: [
           Text(label,
               style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13)),
@@ -4698,6 +5081,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
   Future<void> _sendFileViaDataChannel(File file, {String? remoteDestDir}) async {
     final strings = context.stringsRead;
+    if (!_canSendFiles) return;
     final filename = file.uri.pathSegments.last;
     final totalSize = await file.length();
     if (totalSize > 1024 * 1024 * 1024) {
@@ -4711,12 +5095,12 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
     // Stream hash calculation to avoid memory bloat
     final digest = await crypto.sha256.bind(file.openRead()).first;
-    if (!mounted || _isCleanedUp) return;
+    if (!mounted || !_canSendFiles) return;
     final checksum = digest.toString();
 
     const chunkSize = 32768; // 32 KB
     final totalChunks = (totalSize / chunkSize).ceil();
-    final transferId = 'file_${DateTime.now().millisecondsSinceEpoch}';
+    final transferId = 'file_${DateTime.now().microsecondsSinceEpoch}_${++_fileSequence}';
     final startTime = DateTime.now();
     DateTime lastSpeedTime = startTime;
     int lastSpeedBytes = 0;
@@ -4748,7 +5132,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       targetDir: remoteDestDir,
     );
 
-    _currentFileAckCompleter = Completer<bool>();
+    final ack = _currentFileAckCompleter = Completer<bool>();
 
     try {
       final startPayload = <String, dynamic>{
@@ -4771,39 +5155,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       final raf = await file.open(mode: FileMode.read);
       try {
         for (int i = 0; i < totalChunks; i++) {
-          if (transferItem.isCancelled) {
-            _sendDataMessage({
-              'type': 'file_reject',
-              'transfer_id': transferId,
-              'filename': filename,
-              'reason': 'cancelled_by_operator',
-            });
-            _activeFileTransferNotifier.value = LinkFileTransferState(
-              id: transferId,
-              filename: filename,
-              totalSize: totalSize,
-              transferredBytes: transferItem.transferredBytes,
-              progress: transferItem.progress,
-              isOutgoing: true,
-              status: 'cancelled',
-              errorMessage: 'Cancelled by operator',
-              targetDir: remoteDestDir,
-            );
-            _transferResetTimer?.cancel();
-            _transferResetTimer = Timer(const Duration(seconds: 4), () {
-              if (mounted && _activeFileTransferNotifier.value?.id == transferId) {
-                _activeFileTransferNotifier.value = null;
-              }
-            });
-            if (mounted) {
-              setState(() {
-                transferItem.status = 'cancelled';
-              });
-            }
-            return;
-          }
-
+          if (transferItem.isCancelled || _isCleanedUp) return;
+          if (ack.isCompleted) throw StateError('transfer_rejected');
           final chunkBytes = await raf.read(chunkSize);
+          if (transferItem.isCancelled || _isCleanedUp) return;
+          if (chunkBytes.isEmpty) throw StateError('source_changed');
           final b64 = base64Encode(chunkBytes);
 
           if (!_sendDataMessage({
@@ -4857,7 +5213,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
               int buffered = await _dataChannel!.getBufferedAmount();
               if (buffered > 2 * 1024 * 1024) {
                 while (buffered > 512 * 1024 &&
-                    !transferItem.isCancelled &&
+                    !transferItem.isCancelled && !ack.isCompleted &&
                     !_isCleanedUp &&
                     _isDataChannelActive) {
                   await Future.delayed(const Duration(milliseconds: 15));
@@ -4873,6 +5229,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         await raf.close();
       }
 
+      if (transferItem.isCancelled || _isCleanedUp) return;
+      if (ack.isCompleted) throw StateError('transfer_rejected');
       if (!_sendDataMessage({
         'type': 'file_end',
         'transfer_id': transferId,
@@ -4897,10 +5255,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         targetDir: remoteDestDir,
       );
 
-      final ok = await _currentFileAckCompleter!.future.timeout(
+      final ok = await ack.future.timeout(
         const Duration(seconds: 45),
         onTimeout: () => false,
       );
+      if (!mounted || _isCleanedUp || transferItem.isCancelled) return;
 
       _activeFileTransferNotifier.value = LinkFileTransferState(
         id: transferId,
@@ -4966,6 +5325,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       _logConnection('operator.exception',
           error: e,
           fields: {'phase': 'send_file_via_data_channel', 'result': 'failed'});
+      if (!mounted || _isCleanedUp || transferItem.isCancelled) return;
 
       _activeFileTransferNotifier.value = LinkFileTransferState(
         id: transferId,
@@ -5009,7 +5369,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         ));
       }
     } finally {
-      if (mounted) {
+      if (mounted && !_isCleanedUp && _currentSendingTransfer == transferItem) {
+        _currentFileAckCompleter = null;
         setState(() {
           _isSendingFile = false;
           _currentSendingTransfer = null;
@@ -5019,8 +5380,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
   }
 
   void _cancelActiveFileTransfer(_ConsoleFileTransfer transfer) {
-    if (transfer == _currentSendingTransfer) {
+    if (transfer == _currentSendingTransfer && transfer.status == 'sending') {
       transfer.isCancelled = true;
+      _sendDataMessage({
+        'type': 'file_reject', 'transfer_id': transfer.id, 'reason': 'cancelled_by_operator',
+      });
       _activeFileTransferNotifier.value = LinkFileTransferState(
         id: transfer.id,
         filename: transfer.filename,
@@ -5033,14 +5397,12 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       );
       _transferResetTimer?.cancel();
       _transferResetTimer = Timer(const Duration(seconds: 4), () {
-        if (mounted && _activeFileTransferNotifier.value?.id == transfer.id) {
+        if (mounted && !_isCleanedUp && _activeFileTransferNotifier.value?.id == transfer.id) {
           _activeFileTransferNotifier.value = null;
         }
       });
       setState(() {
         transfer.status = 'cancelled';
-        _isSendingFile = false;
-        _currentSendingTransfer = null;
       });
     }
   }
@@ -5071,7 +5433,16 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
     final totalChunks = (data['total_chunks'] as num?)?.toInt() ?? 1;
     final checksum = data['checksum']?.toString();
 
-    if (transferId.isEmpty || totalSize > 1024 * 1024 * 1024) return;
+    if (!_canManageFiles || transferId.isEmpty ||
+        (widget.isLink && _pendingDownloadId != transferId) ||
+        _activeIncomingDownloads.containsKey(transferId)) {
+      return;
+    }
+    if (totalSize < 0 || totalSize > 1024 * 1024 * 1024 ||
+        totalChunks < 0 || (totalSize > 0 && totalChunks == 0)) {
+      _stopDownload(transferId, cancelled: false);
+      return;
+    }
 
     final item = _ConsoleFileTransfer(
       id: transferId,
@@ -5097,12 +5468,15 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       }
 
       final dir = Directory(dirPath);
-      if (!await dir.exists()) {
+      // Link uses a folder the operator has already selected. Install the
+      // receiver synchronously so a following chunk cannot outrun file_start.
+      if (!widget.isLink && !await dir.exists()) {
         await dir.create(recursive: true);
       }
+      if (_isCleanedUp || !mounted) return;
 
       final targetPath = resolveNonCollidingFilePath(dir.path, filename);
-      final partPath = '$targetPath.part';
+      final partPath = resolveNonCollidingFilePath(dir.path, '$filename.part');
       final partFile = File(partPath);
       final sink = partFile.openWrite();
       final digestSink = _DigestAccumulator();
@@ -5123,6 +5497,14 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       );
 
       _activeIncomingDownloads[transferId] = dl;
+      _pendingDownloadId = null;
+      _customDownloadDir = null;
+      _watchDownload(transferId);
+      unawaited(sink.done.catchError((Object error) {
+        if (_activeIncomingDownloads[transferId] == dl) {
+          _stopDownload(transferId, cancelled: false);
+        }
+      }));
 
       _activeFileTransferNotifier.value = LinkFileTransferState(
         id: transferId,
@@ -5149,6 +5531,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       _logConnection('operator.exception',
           error: e,
           fields: {'phase': 'handle_incoming_file_start', 'result': 'failed'});
+      _stopDownload(transferId, cancelled: false);
     }
   }
 
@@ -5161,6 +5544,13 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
     try {
       final bytes = base64Decode(base64Data);
+      if (data['chunk_index'] != dl.receivedChunks ||
+          dl.receivedChunks >= dl.totalChunks ||
+          dl.receivedBytes + bytes.length > dl.totalSize) {
+        _stopDownload(transferId, cancelled: false);
+        return;
+      }
+      _watchDownload(transferId);
       dl.sink.add(bytes);
       dl.inputSink.add(bytes);
       dl.receivedBytes += bytes.length;
@@ -5207,6 +5597,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       _logConnection('operator.exception',
           error: e,
           fields: {'phase': 'handle_incoming_file_chunk', 'result': 'failed'});
+      _stopDownload(transferId, cancelled: false);
     }
   }
 
@@ -5215,6 +5606,12 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
         data['transfer_id']?.toString() ?? data['id']?.toString() ?? '';
     final dl = _activeIncomingDownloads.remove(transferId);
     if (dl == null) return;
+    _downloadTimeout?.cancel();
+    _activeFileTransferNotifier.value = LinkFileTransferState(
+      id: dl.id, filename: dl.filename, totalSize: dl.totalSize,
+      transferredBytes: dl.receivedBytes, progress: 1, isOutgoing: false,
+      status: 'waiting_ack',
+    );
 
     bool success = false;
     String actualChecksum = '';
@@ -5233,9 +5630,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
           expectedChecksum.isEmpty ||
           actualChecksum.toLowerCase() == expectedChecksum.toLowerCase();
 
-      final sizeMatch = dl.totalSize <= 0 || dl.receivedBytes == dl.totalSize;
+      final sizeMatch = dl.receivedBytes == dl.totalSize &&
+          dl.receivedChunks == dl.totalChunks;
 
-      if (checksumMatch && sizeMatch) {
+      if (!_isCleanedUp && checksumMatch && sizeMatch &&
+          !await File(dl.targetPath).exists()) {
         await dl.partFile.rename(dl.targetPath);
         success = true;
       } else {
@@ -5248,6 +5647,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
           fields: {'phase': 'handle_incoming_file_end', 'result': 'failed'});
     }
 
+    if (_isCleanedUp || !mounted) return;
     _sendDataMessage(
         {'type': 'file_ack', 'transfer_id': transferId, 'ok': success});
 
@@ -5409,7 +5809,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   ElevatedButton.icon(
-                    onPressed: _openFileManagerDialog,
+                    onPressed: _canManageFiles ? _openFileManagerDialog : null,
                     icon: const Icon(Icons.folder_shared, size: 18),
                     label: Text(
                       strings.fileManagerTitle,
@@ -5550,15 +5950,17 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              if ((t.status == 'sending' || t.status == 'receiving') &&
-                  t == _currentSendingTransfer)
+              if ((t.status == 'sending' && t == _currentSendingTransfer) ||
+                  (t.status == 'receiving' && _activeIncomingDownloads.containsKey(t.id)))
                 IconButton(
                   icon: const Icon(Icons.cancel,
                       size: 16, color: Color(0xFFEF4444)),
                   tooltip: strings.consoleFileCancelTooltip,
                   padding: EdgeInsets.zero,
                   constraints: const BoxConstraints(),
-                  onPressed: () => _cancelActiveFileTransfer(t),
+                  onPressed: () => t.isOutgoing
+                      ? _cancelActiveFileTransfer(t)
+                      : _stopDownload(t.id, cancelled: true),
                 ),
             ],
           ),
@@ -5627,67 +6029,63 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                 tooltip: strings.backTooltip,
                 onPressed: () => Navigator.of(context).pop(),
               ),
-              if (isLink)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0284C7),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: const Text(
-                    'LINK',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 10,
-                    ),
-                  ),
-                )
-              else if (isOwner)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF8B5CF6),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: const Text(
-                    'CONSOLE',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 10,
-                    ),
-                  ),
-                ),
-              const SizedBox(width: 6),
               Expanded(
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        pcName,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                child: LayoutBuilder(builder: (context, constraints) {
+                  // Keep all six actions, especially End, on the screen even
+                  // when accessibility text leaves room for only a status dot.
+                  final scale = MediaQuery.textScalerOf(context).scale(10) / 10;
+                  final showBadge = constraints.maxWidth > (isLink ? 80 : 112) * scale;
+                  return Tooltip(
+                    message: pcName,
+                    child: Row(
+                      children: [
+                        if (showBadge && (isLink || isOwner))
+                          Container(
+                            margin: const EdgeInsets.only(right: 6),
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: isLink ? const Color(0xFF0284C7) : const Color(0xFF8B5CF6),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              isLink ? 'LINK' : 'CONSOLE',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 10,
+                              ),
+                            ),
+                          ),
+                        if (constraints.maxWidth > 35) ...[
+                          Flexible(
+                            child: Text(
+                              pcName,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        if (constraints.maxWidth >= 7)
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              color: _isConnected
+                                  ? const Color(0xFF10B981)
+                                  : const Color(0xFFF59E0B),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                      ],
                     ),
-                    const SizedBox(width: 6),
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        color: _isConnected
-                            ? const Color(0xFF10B981)
-                            : const Color(0xFFF59E0B),
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                  ],
-                ),
+                  );
+                }),
               ),
               IconButton(
                 icon: Icon(
@@ -5729,11 +6127,12 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                   setState(() {
                     if (_zoomMode == OperatorZoomMode.fit) {
                       _zoomMode = OperatorZoomMode.zoomIn;
+                      _applyVideoZoom(1.25);
                     } else if (_zoomMode == OperatorZoomMode.zoomIn) {
-                      _zoomMode = OperatorZoomMode.original;
+                      _zoomToOriginal();
                     } else {
                       _zoomMode = OperatorZoomMode.fit;
-                      _videoTransform.value = Matrix4.identity();
+                      _applyVideoZoom(1);
                     }
                   });
                 },
@@ -5754,6 +6153,12 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                     color: Color(0xFF38BDF8), size: 20),
                 color: const Color(0xFF1E293B),
                 itemBuilder: (ctx) => [
+                  if (_display.permissions.available)
+                    PopupMenuItem(
+                      value: 'display',
+                      enabled: _displayReady,
+                      child: Text(displayTitle(strings.isRu)),
+                    ),
                   PopupMenuItem(
                     value: 'quality_balanced',
                     child: Text(
@@ -5781,6 +6186,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                   ),
                   PopupMenuItem(
                     value: 'screenshot',
+                    enabled: _frameReady,
                     child: Text(
                       strings.consoleScreenshotTooltip,
                       style: const TextStyle(color: Colors.white, fontSize: 13),
@@ -5788,6 +6194,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                   ),
                   PopupMenuItem(
                     value: 'stats',
+                    enabled: _isConnected,
                     child: Text(
                       strings.connectionStats,
                       style: const TextStyle(color: Colors.white, fontSize: 13),
@@ -5804,6 +6211,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                     ),
                   PopupMenuItem(
                     value: 'files',
+                    enabled: _canManageFiles,
                     child: Text(
                       strings.consoleFilesTooltip,
                       style: const TextStyle(color: Colors.white, fontSize: 13),
@@ -5812,6 +6220,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                 ],
                 onSelected: (val) {
                   switch (val) {
+                    case 'display':
+                      unawaited(_chooseDisplay());
+                      break;
                     case 'quality_balanced':
                       _setVideoQuality('balanced');
                       break;
@@ -5819,7 +6230,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                       _setVideoQuality('best');
                       break;
                     case 'quality_economy':
-                      _setVideoQuality('economy');
+                      _setVideoQuality('low');
                       break;
                     case 'screenshot':
                       if (_frameReady) _takeScreenshot();
@@ -6079,7 +6490,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
       body: Column(
         children: [
           // Верхняя панель управления (Toolbar)
-          if (!kIsWeb && (Platform.isAndroid || Platform.isIOS))
+          if (_mobileLayout)
             if (_isMobileToolbarVisible)
               _buildMobileTopBar(context, strings, isLink, isOwner, pcName)
             else
@@ -6238,7 +6649,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                               ),
                             );
                           }).toList(),
-                          onChanged: (val) {
+                          disabledHint: const SizedBox.square(
+                            dimension: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          onChanged: _screenSwitchTimer != null || _display.pauseInput ? null : (val) {
                             if (val != null) _switchScreen(val);
                           },
                         ),
@@ -6277,16 +6692,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                         onPressed: () {
                           setState(() {
                             if (_zoomMode == OperatorZoomMode.fit) {
-                              _zoomMode = OperatorZoomMode.original;
-                              final box = _videoKey.currentContext
-                                  ?.findRenderObject() as RenderBox?;
-                              _applyVideoZoom(box == null
-                                  ? 1
-                                  : math.max(
-                                      _remoteRenderer.videoWidth /
-                                          box.size.width,
-                                      _remoteRenderer.videoHeight /
-                                          box.size.height));
+                              _zoomToOriginal();
                             } else {
                               _zoomMode = OperatorZoomMode.fit;
                               _applyVideoZoom(1);
@@ -6362,8 +6768,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                               color: const Color(0xFF38BDF8),
                             ),
                             const SizedBox(width: 8),
-                            Text(strings.consoleQualityBest,
-                                style: const TextStyle(color: Colors.white)),
+                            Flexible(child: Text(strings.consoleQualityBest,
+                                style: const TextStyle(color: Colors.white))),
                           ],
                         ),
                       ),
@@ -6379,8 +6785,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                               color: const Color(0xFF38BDF8),
                             ),
                             const SizedBox(width: 8),
-                            Text(strings.consoleQualityBalanced,
-                                style: const TextStyle(color: Colors.white)),
+                            Flexible(child: Text(strings.consoleQualityBalanced,
+                                style: const TextStyle(color: Colors.white))),
                           ],
                         ),
                       ),
@@ -6396,8 +6802,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                               color: const Color(0xFF38BDF8),
                             ),
                             const SizedBox(width: 8),
-                            Text(strings.consoleQualityLow,
-                                style: const TextStyle(color: Colors.white)),
+                            Flexible(child: Text(strings.consoleQualityLow,
+                                style: const TextStyle(color: Colors.white))),
                           ],
                         ),
                       ),
@@ -6430,19 +6836,36 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                     onPressed: _isConnected ? _toggleRemoteAudio : null,
                   ),
 
+                  if (_display.permissions.available)
+                    IconButton(
+                      tooltip: _isInputBlocked || _requestedBlock != null
+                          ? (strings.isRu ? 'Сначала разблокируйте ввод' : 'Unblock input first')
+                          : displayTitle(strings.isRu),
+                      icon: Icon(Icons.desktop_windows_outlined,
+                          color: Theme.of(context).colorScheme.primary, size: 20),
+                      onPressed: _displayReady ? _chooseDisplay : null,
+                    ),
+
                   // Блокировка ввода
                   IconButton(
                     icon: Icon(
-                      _isInputBlocked ? Icons.lock : Icons.lock_open,
+                      _blockConfirmation != null ? Icons.hourglass_top :
+                          _isInputBlocked ? Icons.lock :
+                          _requestedBlock != null ? Icons.lock_reset : Icons.lock_open,
                       color: _isInputBlocked
                           ? const Color(0xFFEF4444)
                           : const Color(0xFF94A3B8),
                       size: 18,
                     ),
-                    tooltip: _isInputBlocked
+                    tooltip: _display.visible
+                        ? (strings.isRu ? 'Сначала верните изображение' : 'Restore displays first')
+                        : _requestedBlock != null && _blockConfirmation == null
+                        ? (strings.isRu ? 'Повторить разблокировку ввода' : 'Retry unblocking input')
+                        : _isInputBlocked
                         ? strings.unblockClientInputTooltip
                         : strings.blockClientInputTooltip,
-                    onPressed: _controlReady ? _toggleBlockInput : null,
+                    onPressed: _controlReady && _blockConfirmation == null &&
+                        !_display.visible ? _toggleBlockInput : null,
                   ),
 
                   // Горячие клавиши
@@ -6550,10 +6973,12 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                           : const Color(0xFF64748B),
                       size: 18,
                     ),
-                    tooltip: _autoSyncClipboard
+                    tooltip: !_clipboardIn
+                        ? (strings.isRu ? 'Передача буфера на ПК запрещена' : 'Clipboard to PC disabled')
+                        : _autoSyncClipboard
                         ? strings.clipboardAutoSyncEnabled
                         : strings.clipboardAutoSyncDisabled,
-                    onPressed: _controlReady
+                    onPressed: _controlReady && _clipboardIn
                         ? () {
                             setState(() {
                               _autoSyncClipboard = !_autoSyncClipboard;
@@ -6579,7 +7004,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
 
                   // Буфер обмена
                   PopupMenuButton<String>(
-                    enabled: _controlReady,
+                    enabled: _controlReady && (_clipboardIn || _clipboardOut),
                     icon: const Icon(Icons.content_paste,
                         color: Color(0xFF38BDF8), size: 20),
                     tooltip: strings.clipboardTooltip,
@@ -6587,15 +7012,18 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                     itemBuilder: (ctx) => [
                       PopupMenuItem(
                           value: 'send',
+                          enabled: _clipboardIn,
                           child: Text(strings.sendLocalBuffer,
                               style: const TextStyle(color: Colors.white))),
                       PopupMenuItem(
                           value: 'get',
+                          enabled: _clipboardOut,
                           child: Text(strings.readRemoteBuffer,
                               style: const TextStyle(color: Colors.white))),
                       const PopupMenuDivider(),
                       PopupMenuItem(
                           value: 'toggle_auto',
+                          enabled: _clipboardIn,
                           child: Row(
                             children: [
                               Icon(
@@ -6608,7 +7036,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                                     : Colors.white54,
                               ),
                               const SizedBox(width: 8),
-                              Text(
+                              Flexible(child: Text(
                                 _autoSyncClipboard
                                     ? strings.clipboardAutoSyncEnabled
                                     : strings.clipboardAutoSyncDisabled,
@@ -6617,7 +7045,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                                       ? const Color(0xFF10B981)
                                       : Colors.white70,
                                 ),
-                              ),
+                              )),
                             ],
                           )),
                     ],
@@ -6835,9 +7263,11 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                         : () {
                             final next = !_isControlEnabled;
                             if (!next) {
-                              _sendDataMessage(
-                                  {'type': 'block_input', 'blocked': false});
-                              _isInputBlocked = false;
+                              _manualClipboardRequest?.cancel();
+                              _display.restore();
+                              if (_isInputBlocked || _requestedBlock != null) {
+                                _requestInputBlock(false);
+                              }
                               _releaseAllPressedInputs();
                             }
                             setState(() => _isControlEnabled = next);
@@ -6894,7 +7324,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                   // Кнопка запроса экрана в режиме чата
                   if (_isChatOnly)
                     ElevatedButton.icon(
-                      onPressed: _requestScreenAccess,
+                      onPressed: _requestingScreen ? null : _requestScreenAccess,
                       icon: const Icon(Icons.desktop_windows, size: 14),
                       label: Text(strings.requestScreen2fa,
                           style: const TextStyle(
@@ -6917,8 +7347,10 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                       child: const Icon(Icons.folder_outlined,
                           color: Color(0xFF38BDF8), size: 20),
                     ),
-                    tooltip: strings.fileManagerTitle,
-                    onPressed: _openFileManagerDialog,
+                    tooltip: _filesAllowed
+                        ? strings.fileManagerTitle
+                        : (strings.isRu ? 'Передача файлов запрещена' : 'File transfer disabled'),
+                    onPressed: _canManageFiles ? _openFileManagerDialog : null,
                   ),
 
                   // Перезагрузка удаленного ПК (B3.4)
@@ -6951,6 +7383,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
               ),
             ),
           ),
+
+          if (_display.visible)
+            LinkDisplayNotice(controller: _display, ru: strings.isRu),
 
           // Карточка с контрольным числом (если сеанс ожидает подтверждения).
           if (!_isConnected && !_isChatOnly && _currentNumberMatch != null)
@@ -7009,118 +7444,87 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
               },
               onKeyEvent: (node, event) {
                 if (!_controlReady) return KeyEventResult.ignored;
-                final isDown = event is KeyDownEvent || event is KeyRepeatEvent;
-                final isCtrlOrCmd = HardwareKeyboard.instance.isControlPressed ||
-                    HardwareKeyboard.instance.isMetaPressed;
-                final isKeyC = event.logicalKey == LogicalKeyboardKey.keyC;
-                final isKeyV = event.logicalKey == LogicalKeyboardKey.keyV;
-
-                final msg = _remoteKeyboard.message(event);
-                final keyIdent =
-                    msg['key']?.toString() ?? event.logicalKey.keyLabel;
-                if (isDown) {
-                  _pressedKeys.add(keyIdent);
-                } else {
-                  _pressedKeys.remove(keyIdent);
-                }
-
-                // Active clipboard: перехват Ctrl+C / Cmd+C для подтягивания буфера с хоста
-                if (isCtrlOrCmd && isKeyC && isDown) {
-                  _sendDataMessage(msg);
-                  _clipboardFetchTimer?.cancel();
-                  _clipboardFetchTimer =
-                      Timer(const Duration(milliseconds: 120), () {
-                    if (mounted && _controlReady) {
-                      _requestRemoteClipboard(silent: true);
-                    }
-                  });
-                  return KeyEventResult.handled;
-                }
-
-                // Active clipboard: перехват Ctrl+V / Cmd+V для гарантированной опережающей синхронизации буфера
-                if (isCtrlOrCmd && isKeyV && isDown) {
-                  _handlePasteKeyAhead(msg);
-                  return KeyEventResult.handled;
-                }
-
-                _sendDataMessage(msg);
+                _forwardKey(event, HardwareKeyboard.instance.isControlPressed ||
+                    HardwareKeyboard.instance.isMetaPressed);
                 return KeyEventResult.handled;
               },
               child: Listener(
                 behavior: HitTestBehavior.opaque,
                 onPointerHover: (ev) => _sendPointerEvent('move', ev, 0),
                 onPointerMove: (ev) {
-                  if (!kIsWeb &&
-                      (Platform.isAndroid || Platform.isIOS) &&
-                      (ev.kind == ui.PointerDeviceKind.touch ||
-                          ev.kind == ui.PointerDeviceKind.stylus)) {
-                    if (_touchDownPosition != null) {
-                      final dist = (ev.position - _touchDownPosition!).distance;
-                      if (dist > 15) {
-                        _touchLongPressTimer?.cancel();
-                        _touchLongPressTimer = null;
-                      }
+                  if (_activeTouches.contains(ev.pointer)) {
+                    final down = _pendingTouch;
+                    if (down?.pointer == ev.pointer) {
+                      if ((ev.position - down!.position).distance <= 15) return;
+                      _pendingTouch = null;
+                      _touchLongPressTimer?.cancel();
+                      if (_zoomMode != OperatorZoomMode.fit || !_controlReady) return;
+                      // A one-finger drag in fit mode starts at the original touch.
+                      final button = pointerDownButton(
+                          down.buttons, _mouseClickMode == MouseClickMode.right);
+                      _pointerDownButtons[ev.pointer] = button;
+                      _sendPointerEvent('mouse_down', down, button);
                     }
+                    if (!_pointerDownButtons.containsKey(ev.pointer)) return;
                   }
                   _sendPointerEvent('move', ev, 0);
                 },
                 onPointerDown: (ev) {
-                  _syncLocalClipboardNow();
-                  if (!_controlReady) {
-                    _logConnection('operator.action.blocked', fields: {
-                      'reason': 'control_unavailable',
-                      'result': 'blocked'
+                  if (!_controlReady || !_frameReady) return;
+                  _keyboardFocus.requestFocus();
+                  if (_mobileLayout &&
+                      (ev.kind == ui.PointerDeviceKind.touch ||
+                          ev.kind == ui.PointerDeviceKind.stylus)) {
+                    _activeTouches.add(ev.pointer);
+                    _pendingTouch = null;
+                    _touchLongPressTimer?.cancel();
+                    if (_activeTouches.length > 1 || _isOutsideVideo(ev.position)) return;
+                    // Delay the remote click until this is known to be a tap,
+                    // rather than the beginning of a pan or pinch.
+                    _pendingTouch = ev;
+                    _touchLongPressTimer =
+                        Timer(const Duration(milliseconds: 500), () {
+                      if (!mounted || !_controlReady || _pendingTouch != ev) return;
+                      _pendingTouch = null;
+                      HapticFeedback.selectionClick();
+                      _pointerDownButtons[ev.pointer] = 2;
+                      _sendPointerEvent('mouse_down', ev, 2);
                     });
                     return;
                   }
-                  _keyboardFocus.requestFocus();
-                  // A4.3: проверка letterbox до записи кнопки в map
                   if (_isOutsideVideo(ev.position)) return;
+                  _syncLocalClipboardNow();
                   final btn = pointerDownButton(
                       ev.buttons, _mouseClickMode == MouseClickMode.right);
                   _pointerDownButtons[ev.pointer] = btn;
                   _sendPointerEvent('mouse_down', ev, btn);
-
-                  if (!kIsWeb &&
-                      (Platform.isAndroid || Platform.isIOS) &&
-                      (ev.kind == ui.PointerDeviceKind.touch ||
-                          ev.kind == ui.PointerDeviceKind.stylus)) {
-                    _touchDownPosition = ev.position;
-                    _touchDownPointer = ev.pointer;
-                    _touchLongPressTimer?.cancel();
-                    _touchLongPressTimer =
-                        Timer(const Duration(milliseconds: 500), () {
-                      if (!mounted || !_controlReady) return;
-                      HapticFeedback.selectionClick();
-                      final p = _touchDownPointer;
-                      if (p != null && _pointerDownButtons.containsKey(p)) {
-                        _sendPointerEvent('mouse_up', ev, 0);
-                        _pointerDownButtons[p] = 2;
-                        _sendPointerEvent('mouse_down', ev, 2);
-                      }
-                    });
-                  }
                 },
                 onPointerUp: (ev) {
-                  _touchLongPressTimer?.cancel();
-                  _touchLongPressTimer = null;
-                  // A4.1: сначала удаляем из map, чтобы не утекало при !_controlReady
-                  final btn = _pointerDownButtons.remove(ev.pointer) ?? 0;
-                  if (!_controlReady) {
-                    _logConnection('operator.action.blocked', fields: {
-                      'reason': 'control_unavailable',
-                      'result': 'blocked'
-                    });
-                    return;
+                  _activeTouches.remove(ev.pointer);
+                  final down = _pendingTouch;
+                  if (down != null && down.pointer == ev.pointer) {
+                    _touchLongPressTimer?.cancel();
+                    _pendingTouch = null;
+                    if (!_controlReady || !_frameReady || _isOutsideVideo(ev.position)) return;
+                    _syncLocalClipboardNow();
+                    final button = pointerDownButton(
+                        down.buttons, _mouseClickMode == MouseClickMode.right);
+                    _pointerDownButtons[ev.pointer] = button;
+                    _sendPointerEvent('mouse_down', down, button);
                   }
+                  final btn = _pointerDownButtons.remove(ev.pointer);
+                  if (btn == null || !_controlReady) return;
                   _sendPointerEvent('mouse_up', ev, btn);
                   if (_mouseClickMode == MouseClickMode.right) {
                     setState(() => _mouseClickMode = MouseClickMode.left);
                   }
                 },
                 onPointerCancel: (ev) {
-                  _touchLongPressTimer?.cancel();
-                  _touchLongPressTimer = null;
+                  _activeTouches.remove(ev.pointer);
+                  if (_pendingTouch?.pointer == ev.pointer) {
+                    _touchLongPressTimer?.cancel();
+                    _pendingTouch = null;
+                  }
                   final btn = _pointerDownButtons.remove(ev.pointer);
                   if (btn != null && _controlReady) {
                     _sendPointerEvent('mouse_up', ev, btn);
@@ -7189,7 +7593,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                             ),
                             const SizedBox(height: 24),
                             ElevatedButton.icon(
-                              onPressed: _requestScreenAccess,
+                              onPressed: _requestingScreen ? null : _requestScreenAccess,
                               icon: const Icon(Icons.desktop_windows, size: 18),
                               label: Text(strings.requestScreenAccessBtn,
                                   style: const TextStyle(
@@ -7370,8 +7774,8 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                                           child: InteractiveViewer(
                                             transformationController:
                                                 _videoTransform,
-                                            panEnabled: _zoomMode ==
-                                                OperatorZoomMode.zoomIn,
+                                            panEnabled: _zoomMode !=
+                                                OperatorZoomMode.fit,
                                             scaleEnabled: _zoomMode ==
                                                 OperatorZoomMode.zoomIn,
                                             minScale: 1.0,
@@ -7399,8 +7803,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                                           ),
                                         ),
                                         // Кнопка вызова скрытой панели управления на Android/iOS
-                                        if (!kIsWeb &&
-                                            (Platform.isAndroid || Platform.isIOS) &&
+                                        if (_mobileLayout &&
                                             !_isMobileToolbarVisible)
                                           Positioned(
                                             top: MediaQuery.paddingOf(context).top + 8,
@@ -7504,6 +7907,9 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                                             top: 10,
                                             left: 10,
                                             child: Container(
+                                              constraints: BoxConstraints(
+                                                maxWidth: MediaQuery.sizeOf(context).width - 20,
+                                              ),
                                               padding:
                                                   const EdgeInsets.symmetric(
                                                       horizontal: 10,
@@ -7525,7 +7931,7 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                                                       size: 16,
                                                       color: Colors.white),
                                                   const SizedBox(width: 8),
-                                                  Text(
+                                                  Flexible(child: Text(
                                                     strings.isRu
                                                         ? 'Канал управления не отвечает'
                                                         : 'Control channel unreachable',
@@ -7534,10 +7940,14 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                                                         fontSize: 11,
                                                         fontWeight:
                                                             FontWeight.bold),
-                                                  ),
+                                                  )),
                                                   const SizedBox(width: 10),
                                                   GestureDetector(
                                                     onTap: () {
+                                                      if (widget.isLink) {
+                                                        _triggerIceRestart();
+                                                        return;
+                                                      }
                                                       setState(() {
                                                         _dataMessageErrorCount =
                                                             0;
@@ -7574,13 +7984,12 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
             ),
           ),
 
-          // Быстрая панель действий для оператора (скролл, режим клика, ввод текста)
-          // Ш3: панель управления — только при готовом канале управления
-          if (_controlReady)
-            if (!kIsWeb && (Platform.isAndroid || Platform.isIOS))
-              _buildMobileBottomBar(context, strings, isOwner)
-            else
-              Container(
+        ],
+      ),
+      // Reserve space below the video so command notices don't cover controls.
+      bottomNavigationBar: !_controlReady ? null : _mobileLayout
+          ? _buildMobileBottomBar(context, strings, isOwner)
+          : Container(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 decoration: const BoxDecoration(
                   color: Color(0xFF1E293B),
@@ -7678,8 +8087,6 @@ class _SupportOperatorScreenState extends State<SupportOperatorScreen>
                 ),
               ),
             ),
-        ],
-      ),
     );
   }
 }

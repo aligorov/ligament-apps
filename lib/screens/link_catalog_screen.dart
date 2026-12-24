@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import 'support_operator_screen.dart';
+import '../models/link_display.dart';
+import '../widgets/link_display_controls.dart';
 import '../services/auth_state.dart';
 import '../services/debug_log_service.dart';
 import '../services/link_agent_binding_service.dart';
@@ -84,6 +86,8 @@ class _SearchEntry {
       host['username']?.toString() ?? '',
       host['user_name']?.toString() ?? '',
       host['current_user']?.toString() ?? '',
+      host['interactive_username']?.toString() ?? '',
+      host['owner_display_name']?.toString() ?? '',
       host['owner_username']?.toString() ?? '',
       host['ip']?.toString() ?? '',
       host['local_ip']?.toString() ?? '',
@@ -93,6 +97,7 @@ class _SearchEntry {
         ...(host['local_ips'] as List).map((ip) => ip.toString()),
       host['department']?.toString() ?? '',
       host['ad_ou']?.toString() ?? '',
+      host['ou_target']?.toString() ?? '',
       host['group_name']?.toString() ?? '',
       host['os_family']?.toString() ?? '',
       host['os_version']?.toString() ?? '',
@@ -293,9 +298,17 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     final hosts = _searchIndex!.search(_query);
     final folders = <String, Map<String, List<Map<String, dynamic>>>>{};
     final ouRawTargets = <String, String>{};
+    final ouLabels = <String, Set<String>>{};
+    for (final host in auth.linkHosts) {
+      final target = host['ou_target'];
+      if (target is String && target.isNotEmpty) {
+        ouLabels.putIfAbsent(formatOU(target), () => <String>{}).add(target);
+      }
+    }
     for (final host in hosts) {
-      final rawOU = host['ad_ou']?.toString().trim() ?? '';
-      final formattedOU = formatOU(rawOU);
+      final rawOU = (host['ou_target'] ?? host['ad_ou'])?.toString().trim() ?? '';
+      final label = formatOU(rawOU);
+      final formattedOU = (ouLabels[label]?.length ?? 0) > 1 ? rawOU : label;
       final ou = formattedOU.isNotEmpty
           ? formattedOU
           : (isRu ? 'Без подразделения' : 'Unassigned OU');
@@ -313,6 +326,116 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     final ouNames = folders.keys.toList()
       ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
 
+    final compact = MediaQuery.sizeOf(context).width <
+        MediaQuery.textScalerOf(context).scale(560);
+    final addLabel = isRu ? 'Добавить ПК' : 'Add computer';
+    final addHost = _bindingThisHost || !auth.linkFeatureAvailable
+        ? null
+        : () => _bindThisHost(auth, isRu);
+    final addIcon = _bindingThisHost
+        ? const SizedBox.square(
+            dimension: 14,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : Icon(Icons.add_to_queue_rounded, size: compact ? 22 : 16);
+    final header = Column(
+      children: [
+        // Live Perimeter Awareness (внутренний / внешний периметр)
+        if (clientIp != null || isExternal)
+          Container(
+            margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: isExternal
+                  ? const Color(0xFF451A03)
+                  : const Color(0xFF064E3B),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: isExternal
+                    ? const Color(0xFFD97706)
+                    : const Color(0xFF059669),
+                width: 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  isExternal
+                      ? Icons.cloud_outlined
+                      : Icons.verified_user_outlined,
+                  size: 18,
+                  color: isExternal
+                      ? const Color(0xFFF59E0B)
+                      : const Color(0xFF34D399),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    isExternal
+                        ? (isRu
+                            ? 'Внешний периметр (${clientIp ?? "внешний IP"}) · Подключение требует Step-Up 2FA'
+                            : 'External perimeter (${clientIp ?? "public IP"}) · Step-Up 2FA required')
+                        : (isRu
+                            ? 'Корпоративная сеть (${clientIp ?? "внутренний IP"}) · Доверенный периметр'
+                            : 'Corporate network (${clientIp ?? "internal IP"}) · Trusted perimeter'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: isExternal
+                          ? const Color(0xFFFDE68A)
+                          : const Color(0xFFA7F3D0),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: TextField(
+            controller: _search,
+            onChanged: (value) {
+              DebugLogService.instance.record('ui.catalog.search.changed');
+              setState(() => _query = value);
+            },
+            style: const TextStyle(color: Colors.white),
+            decoration: InputDecoration(
+              hintText: isRu
+                  ? 'Имя, пользователь, OU, ОС или тег'
+                  : 'Name, user, OU, OS or tag',
+              prefixIcon: const Icon(Icons.search, color: Color(0xFF38BDF8)),
+              suffixIcon: _query.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: isRu ? 'Очистить' : 'Clear',
+                      onPressed: () {
+                        DebugLogService.instance
+                            .record('ui.catalog.search.clear');
+                        _search.clear();
+                        setState(() => _query = '');
+                      },
+                      icon: const Icon(Icons.close),
+                    ),
+              filled: true,
+              fillColor: const Color(0xFF131B2B).withValues(alpha: 0.85),
+              border:
+                  OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+          ),
+        ),
+        if (auth.linkHostsLoading) const LinearProgressIndicator(minHeight: 2),
+        if (auth.linkHostsError != null && auth.linkHosts.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              isRu
+                  ? 'Не удалось обновить каталог. Доступность ПК неизвестна.'
+                  : 'Inventory refresh failed. PC availability is unknown.',
+              style: const TextStyle(color: Colors.amber),
+            ),
+          ),
+      ],
+    );
     return NeuralMeshBackground(
       child: Scaffold(
         backgroundColor: Colors.transparent,
@@ -327,9 +450,11 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
           shape: const Border(
             bottom: BorderSide(color: Color(0x1AFFFFFF), width: 1),
           ),
-          title: Text(
-            isRu ? 'Ligament Link' : 'Ligament Link',
-            style: const TextStyle(
+          title: const Text(
+            'Ligament Link',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
               color: Colors.white,
               fontSize: 18,
               fontWeight: FontWeight.w700,
@@ -337,29 +462,26 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
           ),
           actions: [
             if (Platform.isWindows || Platform.isMacOS || Platform.isLinux)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                child: FilledButton.tonalIcon(
-                  onPressed: _bindingThisHost || !auth.linkFeatureAvailable
-                      ? null
-                      : () => _bindThisHost(auth, isRu),
-                  label: Text(
-                    isRu ? 'Добавить ПК' : 'Add computer',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  icon: _bindingThisHost
-                      ? const SizedBox.square(
-                          dimension: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.add_to_queue_rounded, size: 16),
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 0),
-                    minimumSize: const Size(0, 32),
+              if (compact)
+                IconButton(
+                  tooltip: addLabel,
+                  icon: addIcon,
+                  onPressed: addHost,
+                )
+              else
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: FilledButton.tonalIcon(
+                    onPressed: addHost,
+                    label: Text(addLabel, style: const TextStyle(fontSize: 12)),
+                    icon: addIcon,
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 0),
+                      minimumSize: const Size(0, 32),
+                    ),
                   ),
                 ),
-              ),
             IconButton(
               tooltip: isRu ? 'Обновить каталог' : 'Refresh catalog',
               onPressed: auth.linkHostsLoading
@@ -373,103 +495,16 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
         ),
         body: Column(
           children: [
-            // Live Perimeter Awareness (внутренний / внешний периметр)
-            if (clientIp != null || isExternal)
-              Container(
-                margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: isExternal
-                      ? const Color(0xFF451A03)
-                      : const Color(0xFF064E3B),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: isExternal
-                        ? const Color(0xFFD97706)
-                        : const Color(0xFF059669),
-                    width: 1,
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      isExternal
-                          ? Icons.cloud_outlined
-                          : Icons.verified_user_outlined,
-                      size: 18,
-                      color: isExternal
-                          ? const Color(0xFFF59E0B)
-                          : const Color(0xFF34D399),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        isExternal
-                            ? (isRu
-                                ? 'Внешний периметр (${clientIp ?? "внешний IP"}) · Подключение требует Step-Up 2FA'
-                                : 'External perimeter (${clientIp ?? "public IP"}) · Step-Up 2FA required')
-                            : (isRu
-                                ? 'Корпоративная сеть (${clientIp ?? "внутренний IP"}) · Доверенный периметр'
-                                : 'Corporate network (${clientIp ?? "internal IP"}) · Trusted perimeter'),
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: isExternal
-                              ? const Color(0xFFFDE68A)
-                              : const Color(0xFFA7F3D0),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-              child: TextField(
-                controller: _search,
-                onChanged: (value) {
-                  DebugLogService.instance.record('ui.catalog.search.changed');
-                  setState(() => _query = value);
-                },
-                style: const TextStyle(color: Colors.white),
-                decoration: InputDecoration(
-                  hintText: isRu
-                      ? 'Имя, пользователь, OU, ОС или тег'
-                      : 'Name, user, OU, OS or tag',
-                  prefixIcon: const Icon(Icons.search, color: Color(0xFF38BDF8)),
-                  suffixIcon: _query.isEmpty
-                      ? null
-                      : IconButton(
-                          tooltip: isRu ? 'Очистить' : 'Clear',
-                          onPressed: () {
-                            DebugLogService.instance.record('ui.catalog.search.clear');
-                            _search.clear();
-                            setState(() => _query = '');
-                          },
-                          icon: const Icon(Icons.close),
-                        ),
-                  filled: true,
-                  fillColor: const Color(0xFF131B2B).withValues(alpha: 0.85),
-                  border:
-                      OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                ),
+            if (!compact) header,
+            Expanded(
+              child: CustomScrollView(
+                slivers: [
+                  if (compact) SliverToBoxAdapter(child: header),
+                  _buildBody(auth, ouNames, folders, ouRawTargets, hosts, isRu,
+                      compact),
+                ],
               ),
             ),
-            if (auth.linkHostsLoading)
-              const LinearProgressIndicator(minHeight: 2),
-            if (auth.linkHostsError != null && auth.linkHosts.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Text(
-                  isRu
-                      ? 'Не удалось обновить каталог. Доступность ПК неизвестна.'
-                      : 'Inventory refresh failed. PC availability is unknown.',
-                  style: const TextStyle(color: Colors.amber),
-                ),
-              ),
-            Expanded(
-                child: _buildBody(
-                    auth, ouNames, folders, ouRawTargets, hosts, isRu)),
           ],
         ),
       ),
@@ -483,6 +518,7 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     Map<String, String> ouRawTargets,
     List<Map<String, dynamic>> hosts,
     bool isRu,
+    bool compact,
   ) {
     if (!auth.linkFeatureAvailable) {
       return _message(
@@ -499,7 +535,9 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
       );
     }
     if (auth.linkHostsLoading && auth.linkHosts.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+      return const SliverFillRemaining(
+          hasScrollBody: false,
+          child: Center(child: CircularProgressIndicator()));
     }
     if (hosts.isEmpty) {
       return _message(
@@ -513,52 +551,49 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     }
 
     final rows = _visibleCatalogRows(ouNames, folders, ouRawTargets);
-    return CustomScrollView(
-      slivers: [
-        SliverPadding(
-          padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
-          sliver: SliverList.builder(
-            itemCount: rows.length,
-            itemBuilder: (context, index) {
-              final row = rows[index];
-              return switch (row.type) {
-                _CatalogRowType.ou => _folderRow(
-                    label: row.label,
-                    subtitle: isRu
-                        ? '${row.onlineCount} онлайн · ${row.memberCount} компьютеров'
-                        : '${row.onlineCount} online · ${row.memberCount} computers',
-                    expanded: row.expanded,
-                    onTap: () => _toggleExpansion(row.key),
-                    isOU: true,
-                    isRu: isRu,
-                    onManageAccess: auth.isLinkAdmin && row.target.isNotEmpty
-                        ? () => _showGroupAccessDialog(
-                              type: 'ou',
-                              target: row.target,
-                              label: row.label,
-                              isRu: isRu,
-                              auth: auth,
-                            )
-                        : null,
-                  ),
-                _CatalogRowType.group => _folderRow(
-                    label: row.label,
-                    subtitle: isRu ? '${row.memberCount} ПК' : '${row.memberCount} PCs',
-                    expanded: row.expanded,
-                    onTap: () => _toggleExpansion(row.key),
-                    isOU: false,
-                    isRu: isRu,
-                    onManageAccess: null,
-                  ),
-                _CatalogRowType.host => Padding(
-                    padding: const EdgeInsets.only(left: 32),
-                    child: _hostRow(row.host!, isRu, auth),
-                  ),
-              };
-            },
-          ),
-        ),
-      ],
+    return SliverPadding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+      sliver: SliverList.builder(
+        itemCount: rows.length,
+        itemBuilder: (context, index) {
+          final row = rows[index];
+          return switch (row.type) {
+            _CatalogRowType.ou => _folderRow(
+                label: row.label,
+                subtitle: isRu
+                    ? '${row.onlineCount} онлайн · ${row.memberCount} ПК'
+                    : '${row.onlineCount} online · ${row.memberCount} computers',
+                expanded: row.expanded,
+                onTap: () => _toggleExpansion(row.key),
+                isOU: true,
+                isRu: isRu,
+                onManageAccess: auth.isLinkAdmin && row.target.isNotEmpty
+                    ? () => _showGroupAccessDialog(
+                          type: 'ou',
+                          target: row.target,
+                          label: row.label,
+                          isRu: isRu,
+                          auth: auth,
+                        )
+                    : null,
+              ),
+            _CatalogRowType.group => _folderRow(
+                label: row.label,
+                subtitle:
+                    isRu ? '${row.memberCount} ПК' : '${row.memberCount} PCs',
+                expanded: row.expanded,
+                onTap: () => _toggleExpansion(row.key),
+                isOU: false,
+                isRu: isRu,
+                onManageAccess: null,
+              ),
+            _CatalogRowType.host => Padding(
+                padding: EdgeInsets.only(left: compact ? 0 : 32),
+                child: _hostRow(row.host!, isRu, auth, compact),
+              ),
+          };
+        },
+      ),
     );
   }
 
@@ -694,7 +729,8 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     return '$family $version';
   }
 
-  Widget _hostRow(Map<String, dynamic> host, bool isRu, AuthState auth) {
+  Widget _hostRow(
+      Map<String, dynamic> host, bool isRu, AuthState auth, bool compact) {
     final online = host['is_online'] == true;
     final unknown = host['is_online'] == null;
     final hostname = host['hostname']?.toString().trim();
@@ -718,10 +754,12 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
         host['owner_user_id']?.toString() == currentUserId;
     final isConsoleAllowed = host['console_allowed'] == true;
 
-    final ownerDisplayName = (host['owner_display_name'] ?? '').toString().trim();
+    final ownerDisplayName =
+        (host['owner_display_name'] ?? '').toString().trim();
     final ownerUsername = (host['owner_username'] ?? '').toString().trim();
     final ownerPosition = (host['owner_position'] ?? '').toString().trim();
-    final interactiveUser = (host['interactive_username'] ?? '').toString().trim();
+    final interactiveUser =
+        (host['interactive_username'] ?? '').toString().trim();
 
     final activeSession = host['active_session'] is Map
         ? Map<String, dynamic>.from(host['active_session'] as Map)
@@ -761,7 +799,9 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     } else if (hasActiveSession) {
       if (activeSessionStatus == 'active') {
         statusLabel = activeOperator.isNotEmpty
-            ? (isRu ? 'В сеансе: $activeOperator' : 'In session: $activeOperator')
+            ? (isRu
+                ? 'В сеансе: $activeOperator'
+                : 'In session: $activeOperator')
             : (isRu ? 'В сеансе' : 'In session');
         statusColor = const Color(0xFFA5B4FC);
         indicatorColor = const Color(0xFF818CF8);
@@ -770,12 +810,16 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
         statusLabel = isRu ? 'Подключение...' : 'Connecting...';
         statusColor = const Color(0xFFFBBF24);
         indicatorColor = const Color(0xFFF59E0B);
-        statusTooltip = isRu ? 'Идёт согласование подключения...' : 'Connecting in progress...';
+        statusTooltip = isRu
+            ? 'Идёт согласование подключения...'
+            : 'Connecting in progress...';
       } else {
         statusLabel = isRu ? 'Запрос...' : 'Requesting...';
         statusColor = const Color(0xFFFBBF24);
         indicatorColor = const Color(0xFFF59E0B);
-        statusTooltip = isRu ? 'Ожидание согласия пользователя...' : 'Waiting for user consent...';
+        statusTooltip = isRu
+            ? 'Ожидание согласия пользователя...'
+            : 'Waiting for user consent...';
       }
     } else if (online) {
       statusLabel = isRu ? 'В сети' : 'Online';
@@ -796,7 +840,9 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
             : (interactiveUser.isNotEmpty ? interactiveUser : ''));
     final effectiveLogin = ownerUsername.isNotEmpty
         ? ownerUsername
-        : (ownerDisplayName.isEmpty && interactiveUser.isNotEmpty ? '' : interactiveUser);
+        : (ownerDisplayName.isEmpty && interactiveUser.isNotEmpty
+            ? ''
+            : interactiveUser);
     final effectivePosition = ownerPosition.isNotEmpty
         ? ownerPosition
         : (host['ad_ou'] != null && host['ad_ou'].toString().trim().isNotEmpty
@@ -804,12 +850,224 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
             : '');
 
     // Определяем иконку ОС
-    final isMac = os.toLowerCase().contains('mac') || os.toLowerCase().contains('darwin');
+    final isMac =
+        os.toLowerCase().contains('mac') || os.toLowerCase().contains('darwin');
     final isLinux = os.toLowerCase().contains('linux');
     final deviceIcon = isMac
         ? Icons.laptop_mac
         : (isLinux ? Icons.terminal : Icons.desktop_windows);
 
+    final information = Row(
+      children: [
+        // Иконка устройства со статусом
+        Stack(
+          alignment: Alignment.bottomRight,
+          children: [
+            Tooltip(
+              message: isMac ? 'macOS' : (isLinux ? 'Linux' : 'Windows'),
+              child: Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1E293B),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(
+                  deviceIcon,
+                  size: 20,
+                  color: online
+                      ? const Color(0xFF38BDF8)
+                      : const Color(0xFF94A3B8),
+                ),
+              ),
+            ),
+            Tooltip(
+              message: statusTooltip,
+              child: Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  color: indicatorColor,
+                  shape: BoxShape.circle,
+                  border:
+                      Border.all(color: const Color(0xFF0F172A), width: 1.5),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(width: 12),
+
+        // Основная информация о хосте
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // 1-я строка: Имя ПК + значок «Мой ПК»
+              Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      hostname == null || hostname.isEmpty ? '—' : hostname,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (isOwner && compact)
+                    Tooltip(
+                      message: isRu ? 'Мой ПК' : 'My PC',
+                      child: const Icon(Icons.person_outline,
+                          size: 16, color: Color(0xFF38BDF8)),
+                    )
+                  else if (isOwner) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 5, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0284C7).withValues(alpha: 0.25),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: const Color(0xFF38BDF8).withValues(alpha: 0.5),
+                        ),
+                      ),
+                      child: Text(
+                        isRu ? 'Мой ПК' : 'My PC',
+                        style: const TextStyle(
+                          color: Color(0xFF38BDF8),
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (isConsoleAllowed) ...[
+                    const SizedBox(width: 5),
+                    Tooltip(
+                      message: isRu
+                          ? 'Доступна консоль Winlogon'
+                          : 'Winlogon Console available',
+                      child: const Icon(Icons.terminal,
+                          size: 13, color: Color(0xFF38BDF8)),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 2),
+
+              // 2-я строка: Сотрудник / пользователь + логин
+              if (effectiveName.isNotEmpty || effectiveLogin.isNotEmpty) ...[
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        effectiveName.isNotEmpty
+                            ? effectiveName
+                            : effectiveLogin,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: effectiveName.isNotEmpty
+                              ? const Color(0xFFE2E8F0)
+                              : const Color(0xFF94A3B8),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    if (effectiveLogin.isNotEmpty &&
+                        effectiveLogin != effectiveName) ...[
+                      const SizedBox(width: 4),
+                      Flexible(
+                          child: Text(
+                        '($effectiveLogin)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFF94A3B8),
+                          fontSize: 10,
+                        ),
+                      )),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 1),
+              ],
+
+              // 3-я строка: IP • Должность / OU
+              Text(
+                [
+                  if (firstIpv4 != null && firstIpv4.isNotEmpty)
+                    firstIpv4
+                  else if (host['public_ip'] != null &&
+                      host['public_ip'].toString().isNotEmpty)
+                    host['public_ip'].toString(),
+                  if (effectivePosition.isNotEmpty) effectivePosition,
+                ].where((s) => s.isNotEmpty).join(' • '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Color(0xFF94A3B8),
+                  fontSize: 10,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    final statusText = Text(
+      statusLabel,
+      maxLines: compact ? null : 1,
+      overflow: compact ? null : TextOverflow.ellipsis,
+      style: TextStyle(
+        color: statusColor,
+        fontSize: 11,
+        fontWeight: FontWeight.w500,
+      ),
+    );
+    final connect = OutlinedButton.icon(
+      onPressed: online ? () => _startLinkSession(host, isRu) : null,
+      icon: Icon(
+        hasActiveSession && activeSessionStatus == 'active'
+            ? Icons.people_outline_rounded
+            : Icons.play_arrow_rounded,
+        size: 16,
+      ),
+      label: Text(
+        isRu ? 'Подключить' : 'Connect',
+        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+      ),
+      style: OutlinedButton.styleFrom(
+        foregroundColor: hasActiveSession && activeSessionStatus == 'active'
+            ? const Color(0xFFA5B4FC)
+            : (online ? const Color(0xFF38BDF8) : const Color(0xFF94A3B8)),
+        side: BorderSide(
+          color: hasActiveSession && activeSessionStatus == 'active'
+              ? const Color(0xFF6366F1).withValues(alpha: 0.6)
+              : (online
+                  ? const Color(0xFF0284C7).withValues(alpha: 0.6)
+                  : const Color(0xFF334155)),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+        minimumSize: const Size(0, 32),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+      ),
+    );
+    final options = IconButton(
+      tooltip: isRu ? 'Опции' : 'Options',
+      icon: const Icon(Icons.more_vert, size: 18, color: Color(0xFF94A3B8)),
+      visualDensity: VisualDensity.compact,
+      constraints:
+          compact ? null : const BoxConstraints.tightFor(width: 32, height: 32),
+      padding: EdgeInsets.zero,
+      onPressed: () => _showHostOptions(host, isRu, isUnattended, canManage),
+    );
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -820,214 +1078,39 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
           color: const Color(0xFF334155).withValues(alpha: 0.5),
         ),
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-            // Иконка устройства со статусом
-            Stack(
-              alignment: Alignment.bottomRight,
+      child: compact
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Tooltip(
-                  message: isMac ? 'macOS' : (isLinux ? 'Linux' : 'Windows'),
-                  child: Container(
-                    padding: const EdgeInsets.all(7),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1E293B),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Icon(
-                      deviceIcon,
-                      size: 20,
-                      color: online ? const Color(0xFF38BDF8) : const Color(0xFF94A3B8),
-                    ),
-                  ),
-                ),
+                information,
+                const SizedBox(height: 4),
+                statusText,
+                Row(children: [
+                  Expanded(child: connect),
+                  options,
+                ]),
+              ],
+            )
+          : Row(
+              children: [
+                Expanded(child: information),
+                const SizedBox(width: 8),
                 Tooltip(
                   message: statusTooltip,
-                  child: Container(
-                    width: 9,
-                    height: 9,
-                    decoration: BoxDecoration(
-                      color: indicatorColor,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: const Color(0xFF0F172A), width: 1.5),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: MediaQuery.sizeOf(context).width * .22,
                     ),
+                    child: statusText,
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(width: 12),
-
-            // Основная информация о хосте
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // 1-я строка: Имя ПК + значок «Мой ПК»
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          hostname == null || hostname.isEmpty ? '—' : hostname,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                      if (isOwner) ...[
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF0284C7).withValues(alpha: 0.25),
-                            borderRadius: BorderRadius.circular(4),
-                            border: Border.all(
-                              color: const Color(0xFF38BDF8).withValues(alpha: 0.5),
-                            ),
-                          ),
-                          child: Text(
-                            isRu ? 'Мой ПК' : 'My PC',
-                            style: const TextStyle(
-                              color: Color(0xFF38BDF8),
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (isConsoleAllowed) ...[
-                        const SizedBox(width: 5),
-                        Tooltip(
-                          message: isRu ? 'Доступна консоль Winlogon' : 'Winlogon Console available',
-                          child: const Icon(Icons.terminal, size: 13, color: Color(0xFF38BDF8)),
-                        ),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 2),
-
-                  // 2-я строка: Сотрудник / пользователь + логин
-                  if (effectiveName.isNotEmpty || effectiveLogin.isNotEmpty) ...[
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            effectiveName.isNotEmpty ? effectiveName : effectiveLogin,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: effectiveName.isNotEmpty
-                                  ? const Color(0xFFE2E8F0)
-                                  : const Color(0xFF94A3B8),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                        if (effectiveLogin.isNotEmpty && effectiveLogin != effectiveName) ...[
-                          const SizedBox(width: 4),
-                          Text(
-                            '($effectiveLogin)',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Color(0xFF94A3B8),
-                              fontSize: 10,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 1),
-                  ],
-
-                  // 3-я строка: IP • Должность / OU
-                  Text(
-                    [
-                      if (firstIpv4 != null && firstIpv4.isNotEmpty)
-                        firstIpv4
-                      else if (host['public_ip'] != null && host['public_ip'].toString().isNotEmpty)
-                        host['public_ip'].toString(),
-                      if (effectivePosition.isNotEmpty) effectivePosition,
-                    ].where((s) => s.isNotEmpty).join(' • '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Color(0xFF94A3B8),
-                      fontSize: 10,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-
-            // Действия: статус + кнопка подключения + меню опций
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // Статус В сети / Не в сети / В сеансе / Подключение
-                Text(
-                  statusLabel,
-                  style: TextStyle(
-                    color: statusColor,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-
-                // Кнопка подключения
                 const SizedBox(width: 10),
-                OutlinedButton.icon(
-                  onPressed: online ? () => _startLinkSession(host, isRu) : null,
-                  icon: Icon(
-                    hasActiveSession && activeSessionStatus == 'active'
-                        ? Icons.people_outline_rounded
-                        : Icons.play_arrow_rounded,
-                    size: 16,
-                  ),
-                  label: Text(
-                    isRu ? 'Подключить' : 'Connect',
-                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: hasActiveSession && activeSessionStatus == 'active'
-                        ? const Color(0xFFA5B4FC)
-                        : (online ? const Color(0xFF38BDF8) : const Color(0xFF94A3B8)),
-                    side: BorderSide(
-                      color: hasActiveSession && activeSessionStatus == 'active'
-                          ? const Color(0xFF6366F1).withValues(alpha: 0.6)
-                          : (online
-                              ? const Color(0xFF0284C7).withValues(alpha: 0.6)
-                              : const Color(0xFF334155)),
-                    ),
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
-                    minimumSize: const Size(0, 32),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                  ),
-                ),
-
+                connect,
                 const SizedBox(width: 4),
-
-                // Кнопка вызова дополнительных опций (Сведения, Режим доступа, Удалить)
-                IconButton(
-                  tooltip: isRu ? 'Опции' : 'Options',
-                  icon: const Icon(Icons.more_vert, size: 18, color: Color(0xFF94A3B8)),
-                  visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints.tightFor(width: 32, height: 32),
-                  padding: EdgeInsets.zero,
-                  onPressed: () => _showHostOptions(host, isRu, isUnattended, canManage),
-                ),
+                options,
               ],
             ),
-          ],
-        ),
-      );
+    );
   }
 
   void _showHostOptions(
@@ -1035,12 +1118,14 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     DebugLogService.instance.record('ui.catalog.host_options.open', fields: {'agent_id': host['id']});
     showModalBottomSheet<void>(
       context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF1E293B),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (ctx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(vertical: 8),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1152,6 +1237,7 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
+        scrollable: true,
         title: Text(isRu ? 'Удалить ПК из LINK?' : 'Remove PC from LINK?'),
         content: SizedBox(
           width: 420,
@@ -1335,56 +1421,113 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
 
     Widget detailItem(
       String label,
-      String value, {
+      String rawValue, {
       bool copiable = false,
     }) {
+      final value = rawValue.trim();
       final isDetected = value.isNotEmpty && value != notDetected;
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Row(
+      final caption = Text(
+        label,
+        style: const TextStyle(
+          color: Color(0xFF94A3B8),
+          fontSize: 12,
+          fontWeight: FontWeight.w500,
+        ),
+      );
+      bool? copied;
+      bool copying = false;
+      final field = StatefulBuilder(builder: (fieldContext, update) {
+        return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            SizedBox(
-              width: 150,
-              child: Text(
-                label,
-                style: const TextStyle(
-                  color: Color(0xFF94A3B8),
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: SelectableText(
+                    isDetected ? value : notDetected,
+                    style: TextStyle(
+                      color:
+                          isDetected ? Colors.white : const Color(0xFF64748B),
+                      fontSize: 12,
+                      fontWeight:
+                          isDetected ? FontWeight.w500 : FontWeight.normal,
+                    ),
+                  ),
+                ),
+                if (copiable && isDetected)
+                  IconButton(
+                    tooltip: isRu ? 'Копировать' : 'Copy',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(Icons.copy_rounded,
+                        size: 16, color: Color(0xFF94A3B8)),
+                    onPressed: copying
+                        ? null
+                        : () async {
+                            update(() {
+                              copying = true;
+                              copied = null;
+                            });
+                            bool success;
+                            try {
+                              await Clipboard.setData(
+                                  ClipboardData(text: value));
+                              success = true;
+                            } catch (_) {
+                              success = false;
+                            }
+                            DebugLogService.instance.record(
+                                'ui.catalog.host_details.copy',
+                                fields: {
+                                  'agent_id': host['id'],
+                                  'result': success ? 'copied' : 'failed',
+                                });
+                            if (!fieldContext.mounted) return;
+                            update(() {
+                              copying = false;
+                              copied = success;
+                            });
+                          },
+                  ),
+              ],
+            ),
+            if (copied != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  copied!
+                      ? (isRu
+                          ? 'Скопировано в буфер обмена'
+                          : 'Copied to clipboard')
+                      : (isRu ? 'Не удалось скопировать' : 'Could not copy'),
+                  style: TextStyle(
+                    color: copied! ? const Color(0xFF34D399) : Colors.amber,
+                    fontSize: 12,
+                  ),
                 ),
               ),
-            ),
-            Expanded(
-              child: SelectableText(
-                value.isNotEmpty ? value : notDetected,
-                style: TextStyle(
-                  color: isDetected ? Colors.white : const Color(0xFF64748B),
-                  fontSize: 12,
-                  fontWeight: isDetected ? FontWeight.w500 : FontWeight.normal,
-                ),
-              ),
-            ),
-            if (copiable && isDetected) ...[
-              const SizedBox(width: 4),
-              IconButton(
-                tooltip: isRu ? 'Копировать' : 'Copy',
-                visualDensity: VisualDensity.compact,
-                constraints: const BoxConstraints.tightFor(width: 24, height: 24),
-                padding: EdgeInsets.zero,
-                icon: const Icon(Icons.copy_rounded, size: 14, color: Color(0xFF94A3B8)),
-                onPressed: () {
-                  DebugLogService.instance.record('ui.catalog.host_details.copy', fields: {'agent_id': host['id'], 'result': 'dispatched'});
-                  Clipboard.setData(ClipboardData(text: value));
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                    duration: const Duration(seconds: 1),
-                    content: Text(isRu ? 'Скопировано в буфер: $value' : 'Copied: $value'),
-                  ));
-                },
-              ),
-            ],
           ],
-        ),
+        );
+      });
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: LayoutBuilder(builder: (context, constraints) {
+          if (constraints.maxWidth <
+              MediaQuery.textScalerOf(context).scale(390)) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [caption, field],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(width: 150, child: caption),
+              Expanded(child: field),
+            ],
+          );
+        }),
       );
     }
 
@@ -1417,67 +1560,32 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
       );
     }
 
-    final scrollController = ScrollController();
+    final title = host['hostname']?.toString().trim() ?? '';
     await showDialog<void>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         backgroundColor: const Color(0xFF131B2B),
+        insetPadding: const EdgeInsets.all(12),
         titlePadding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
         contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
         title: Row(
           children: [
-            Icon(deviceIcon, size: 20, color: online ? const Color(0xFF38BDF8) : const Color(0xFF94A3B8)),
+            Icon(deviceIcon,
+                size: 20,
+                color:
+                    online ? const Color(0xFF38BDF8) : const Color(0xFF94A3B8)),
             const SizedBox(width: 8),
             Expanded(
-              child: Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      host['hostname']?.toString() ?? (isRu ? 'Компьютер' : 'Computer'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: Colors.white),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: detailsIndicatorColor,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    detailsStatusLabel,
-                    style: TextStyle(
-                      color: detailsStatusColor,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
+              child: Text(
+                title.isEmpty ? (isRu ? 'Компьютер' : 'Computer') : title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white),
               ),
             ),
-            if (online) ...[
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed: () {
-                  Navigator.pop(dialogCtx);
-                  _startLinkSession(host, isRu);
-                },
-                icon: const Icon(Icons.play_arrow_rounded, size: 15),
-                label: Text(isRu ? 'Подключить' : 'Connect'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: const Color(0xFF38BDF8),
-                  side: const BorderSide(color: Color(0xFF0284C7)),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
-                  minimumSize: const Size(0, 30),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                ),
-              ),
-            ],
             const SizedBox(width: 4),
             IconButton(
               tooltip: isRu ? 'Закрыть' : 'Close',
@@ -1494,13 +1602,38 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
           height: 480,
           child: Scrollbar(
             thumbVisibility: true,
-            controller: scrollController,
             child: SingleChildScrollView(
-              controller: scrollController,
+              primary: true,
               padding: const EdgeInsets.only(right: 12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  Row(
+                    children: [
+                      Icon(Icons.circle, size: 8, color: detailsIndicatorColor),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(detailsStatusLabel,
+                            style: TextStyle(
+                                color: detailsStatusColor, fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                  if (online)
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.pop(dialogCtx);
+                        _startLinkSession(host, isRu);
+                      },
+                      icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                      label: Text(isRu ? 'Подключить' : 'Connect'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF38BDF8),
+                        side: const BorderSide(color: Color(0xFF0284C7)),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                    ),
+                  const SizedBox(height: 8),
                   detailSection(
                     isRu ? 'Система и оборудование' : 'System & Hardware',
                     [
@@ -1589,7 +1722,7 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
         ? Map<String, dynamic>.from(host['active_session'] as Map)
         : null;
     final activeSessionStatus = activeSession?['status']?.toString();
-    if (activeSessionStatus == 'active') {
+    if (const {'requested', 'connecting', 'active'}.contains(activeSessionStatus)) {
       final activeOperator = (activeSession?['operator_display_name'] ??
               activeSession?['operator_username'] ??
               '')
@@ -1599,17 +1732,18 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
       final proceed = await showDialog<bool>(
         context: context,
         builder: (dialogCtx) => AlertDialog(
+          scrollable: true,
           backgroundColor: const Color(0xFF131B2B),
           title: Row(
             children: [
               const Icon(Icons.warning_amber_rounded, color: Color(0xFFF59E0B)),
               const SizedBox(width: 8),
-              Text(isRu ? 'ПК уже занят' : 'PC is busy'),
+              Expanded(child: Text(isRu ? 'ПК уже занят' : 'PC is busy')),
             ],
           ),
           content: Text(isRu
-              ? 'К этому компьютеру сейчас уже подключен оператор$opInfo.\nВы уверены, что хотите подключиться параллельно?'
-              : 'An operator$opInfo is already connected to this PC.\nAre you sure you want to connect concurrently?'),
+              ? 'Оператор$opInfo уже подключается или работает на этом ПК. Дождитесь завершения сеанса.'
+              : 'An operator$opInfo is connecting or using this PC. Wait for the session to end.'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogCtx, false),
@@ -1617,15 +1751,15 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
             ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogCtx, true),
-              child: Text(isRu ? 'Подключиться' : 'Connect anyway'),
+              child: Text(isRu ? 'Проверить снова' : 'Refresh status'),
             ),
           ],
         ),
       );
-      if (proceed != true || !mounted) {
-        DebugLogService.instance.record('ui.catalog.connect.cancelled_busy', fields: {'agent_id': agentId});
-        return;
+      if (proceed == true && mounted) {
+        await context.read<AuthState>().loadLinkHosts();
       }
+      return;
     }
 
     String? mode = 'control';
@@ -1633,7 +1767,7 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
 
     if (isConsoleAllowed) {
       if (interactiveUser.isEmpty) {
-        // ПК заблокирован или на экране входа — подключаемся к системной консоли Winlogon
+        // An empty username is not evidence that the physical desktop is unlocked.
         sessionKind = 'console';
         if (consoleProfile == 'view') mode = 'view';
       } else {
@@ -1641,6 +1775,8 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
         final chosen = await showDialog<String>(
           context: context,
           builder: (dialogContext) => AlertDialog(
+            scrollable: true,
+            insetPadding: const EdgeInsets.all(12),
             backgroundColor: const Color(0xFF131B2B),
             title: Text(isRu ? 'Режим подключения к ПК' : 'Connection mode'),
             content: Text(isRu
@@ -1672,6 +1808,15 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
       sessionKind = 'link';
     }
 
+    var display = LinkDisplayMode.normal;
+    final permissions = LinkDisplayPermissions.catalog(host);
+    if (sessionKind == 'console' && mode == 'control' && permissions.available) {
+      final choice = await chooseLinkDisplay(context,
+          permissions: permissions, ru: isRu, connecting: true);
+      if (choice == null || !mounted) return;
+      display = choice;
+    }
+
     final currentUserId = _getCurrentUserId(context.read<AuthState>());
     final isOwner = currentUserId.isNotEmpty &&
         host['owner_user_id']?.toString() == currentUserId;
@@ -1687,6 +1832,7 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
           isLink: true,
           linkAgentId: agentId,
           linkAccessMode: mode,
+          initialDisplay: display,
           ownerMode: isOwner,
           sessionData: {
             ...host,
@@ -1727,8 +1873,10 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
     );
   }
 
-  Widget _message(String text, IconData icon) => Center(
-        child: Padding(
+  Widget _message(String text, IconData icon) => SliverFillRemaining(
+        hasScrollBody: false,
+        child: Center(
+            child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1740,7 +1888,7 @@ class _LinkCatalogScreenState extends State<LinkCatalogScreen>
                   style: const TextStyle(color: Color(0xFF94A3B8))),
             ],
           ),
-        ),
+        )),
       );
 }
 
@@ -1784,6 +1932,7 @@ class _GroupOperatorItem {
 class _GroupAccessDialogState extends State<_GroupAccessDialog> {
   bool _loading = true;
   bool _saving = false;
+  bool _saveFailed = false;
   String? _error;
   List<_GroupOperatorItem> _operators = [];
 
@@ -1839,8 +1988,12 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
 
   Future<void> _save() async {
     final watch = Stopwatch()..start();
-    DebugLogService.instance.record('ui.catalog.group_access.save.started', fields: {'phase': widget.type, 'count': _operators.length});
-    setState(() => _saving = true);
+    DebugLogService.instance.record('ui.catalog.group_access.save.started',
+        fields: {'phase': widget.type, 'count': _operators.length});
+    setState(() {
+      _saving = true;
+      _saveFailed = false;
+    });
     try {
       final rules = _operators
           .map((op) => {
@@ -1854,7 +2007,11 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
         target: widget.target,
         rules: rules,
       );
-      DebugLogService.instance.record('ui.catalog.group_access.save.completed', fields: {'count': rules.length, 'duration_ms': watch.elapsedMilliseconds});
+      DebugLogService.instance.record('ui.catalog.group_access.save.completed',
+          fields: {
+            'count': rules.length,
+            'duration_ms': watch.elapsedMilliseconds
+          });
       if (!mounted) return;
       Navigator.of(context).pop();
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -1863,14 +2020,13 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
             : 'Group access rights updated.'),
       ));
     } catch (e) {
-      DebugLogService.instance.record('ui.catalog.group_access.save.failed', error: e, fields: {'duration_ms': watch.elapsedMilliseconds});
+      DebugLogService.instance.record('ui.catalog.group_access.save.failed',
+          error: e, fields: {'duration_ms': watch.elapsedMilliseconds});
       if (mounted) {
-        setState(() => _saving = false);
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content:
-              Text('${widget.isRu ? "Ошибка сохранения" : "Save error"}: $e'),
-          backgroundColor: Colors.red.shade800,
-        ));
+        setState(() {
+          _saving = false;
+          _saveFailed = true;
+        });
       }
     }
   }
@@ -1878,118 +2034,153 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
   @override
   Widget build(BuildContext context) {
     final isRu = widget.isRu;
-    return Dialog(
-      backgroundColor: const Color(0xFF0F172A),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 540, maxHeight: 600),
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+    return PopScope(
+        canPop: !_saving,
+        child: Dialog(
+          insetPadding: const EdgeInsets.all(12),
+          backgroundColor: const Color(0xFF0F172A),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 540, maxHeight: 600),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0284C7).withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(Icons.manage_accounts_outlined,
-                        color: Color(0xFF38BDF8), size: 24),
+                  Row(
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0284C7).withValues(alpha: 0.2),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Icon(Icons.manage_accounts_outlined,
+                            color: Color(0xFF38BDF8), size: 24),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              widget.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              widget.type == 'ou'
+                                  ? (widget.target.isNotEmpty &&
+                                          widget.target != widget.label
+                                      ? widget.target
+                                      : (isRu
+                                          ? 'Подразделение (OU) Active Directory'
+                                          : 'Active Directory OU'))
+                                  : (isRu
+                                      ? 'Группа компьютеров'
+                                      : 'Computer group'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Color(0xFF94A3B8), fontSize: 11),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        onPressed:
+                            _saving ? null : () => Navigator.of(context).pop(),
+                        icon: const Icon(Icons.close, color: Color(0xFF94A3B8)),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 12),
+                  const Divider(color: Color(0xFF1E293B), height: 24),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          widget.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
+                    child: CustomScrollView(slivers: [
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Text(
+                            isRu
+                                ? 'Назначьте операторов, которым разрешено подключение к ПК этой группы:'
+                                : 'Assign operators allowed to connect to PCs in this group:',
+                            style: const TextStyle(
+                                color: Color(0xFFCBD5E1), fontSize: 12),
                           ),
                         ),
-                        Text(
-                          widget.type == 'ou'
-                              ? (widget.target.isNotEmpty &&
-                                      widget.target != widget.label
-                                  ? widget.target
-                                  : (isRu
-                                      ? 'Подразделение (OU) Active Directory'
-                                      : 'Active Directory OU'))
-                              : (isRu
-                                  ? 'Группа компьютеров'
-                                  : 'Computer group'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Color(0xFF94A3B8), fontSize: 11),
-                        ),
-                      ],
+                      ),
+                      _buildContent(isRu),
+                    ]),
+                  ),
+                  if (_saveFailed)
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        isRu
+                            ? 'Ошибка сохранения. Повторите попытку.'
+                            : 'Save failed. Try again.',
+                        style:
+                            const TextStyle(color: Colors.amber, fontSize: 12),
+                      ),
                     ),
-                  ),
-                  IconButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close, color: Color(0xFF94A3B8)),
-                  ),
+                  const SizedBox(height: 12),
+                  Align(
+                      alignment: Alignment.centerRight,
+                      child: Wrap(
+                        alignment: WrapAlignment.end,
+                        spacing: 8,
+                        children: [
+                          TextButton(
+                            onPressed: _saving
+                                ? null
+                                : () {
+                                    DebugLogService.instance.record(
+                                        'ui.catalog.group_access.cancelled');
+                                    Navigator.of(context).pop();
+                                  },
+                            child: Text(isRu ? 'Отмена' : 'Cancel'),
+                          ),
+                          FilledButton.icon(
+                            onPressed: _loading ||
+                                    _saving ||
+                                    _error != null ||
+                                    _operators.isEmpty
+                                ? null
+                                : _save,
+                            icon: _saving
+                                ? const SizedBox.square(
+                                    dimension: 16,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.check, size: 18),
+                            label: Text(isRu ? 'Сохранить' : 'Save'),
+                          ),
+                        ],
+                      )),
                 ],
               ),
-              const Divider(color: Color(0xFF1E293B), height: 24),
-              Text(
-                isRu
-                    ? 'Назначьте операторов, которым разрешено подключение к ПК этой группы:'
-                    : 'Assign operators allowed to connect to PCs in this group:',
-                style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 12),
-              ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: _buildContent(isRu),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  TextButton(
-                    onPressed:
-                        _saving ? null : () {
-                          DebugLogService.instance.record('ui.catalog.group_access.cancelled');
-                          Navigator.of(context).pop();
-                        },
-                    child: Text(isRu ? 'Отмена' : 'Cancel'),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton.icon(
-                    onPressed: _loading || _saving ? null : _save,
-                    icon: _saving
-                        ? const SizedBox.square(
-                            dimension: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.check, size: 18),
-                    label: Text(isRu ? 'Сохранить' : 'Save'),
-                  ),
-                ],
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
-    );
+        ));
   }
 
   Widget _buildContent(bool isRu) {
     if (_loading) {
-      return const Center(child: CircularProgressIndicator());
+      return const SliverToBoxAdapter(
+          child: Center(child: CircularProgressIndicator()));
     }
     if (_error != null) {
-      return Center(
+      return SliverToBoxAdapter(
+          child: Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -2006,10 +2197,11 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
             ),
           ],
         ),
-      );
+      ));
     }
     if (_operators.isEmpty) {
-      return Center(
+      return SliverToBoxAdapter(
+          child: Center(
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: Column(
@@ -2028,10 +2220,10 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
             ],
           ),
         ),
-      );
+      ));
     }
 
-    return ListView.separated(
+    return SliverList.separated(
       itemCount: _operators.length,
       separatorBuilder: (_, __) =>
           const Divider(color: Color(0xFF1E293B), height: 1),
@@ -2042,14 +2234,16 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
           dense: true,
           contentPadding:
               const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-          leading: CircleAvatar(
-            backgroundColor: const Color(0xFF1E293B),
-            child: Text(
-              name.isNotEmpty ? name[0].toUpperCase() : '?',
-              style: const TextStyle(
-                  color: Color(0xFF38BDF8), fontWeight: FontWeight.bold),
-            ),
-          ),
+          leading: MediaQuery.sizeOf(context).width < 440
+              ? null
+              : CircleAvatar(
+                  backgroundColor: const Color(0xFF1E293B),
+                  child: Text(
+                    name.isNotEmpty ? name[0].toUpperCase() : '?',
+                    style: const TextStyle(
+                        color: Color(0xFF38BDF8), fontWeight: FontWeight.bold),
+                  ),
+                ),
           title: Text(
             name,
             style: const TextStyle(
@@ -2075,10 +2269,17 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
                   padding: EdgeInsets.zero,
                   constraints:
                       const BoxConstraints.tightFor(width: 32, height: 32),
-                  onPressed: op.hasAccess
+                  onPressed: op.hasAccess && !_saving
                       ? () {
-                          DebugLogService.instance.record('ui.catalog.group_access.unattended.toggle', fields: {'state': op.allowUnattended ? 'disable' : 'enable', 'code': index});
-                          setState(() => op.allowUnattended = !op.allowUnattended);
+                          DebugLogService.instance.record(
+                              'ui.catalog.group_access.unattended.toggle',
+                              fields: {
+                                'state':
+                                    op.allowUnattended ? 'disable' : 'enable',
+                                'code': index
+                              });
+                          setState(
+                              () => op.allowUnattended = !op.allowUnattended);
                         }
                       : null,
                   icon: Icon(
@@ -2101,13 +2302,20 @@ class _GroupAccessDialogState extends State<_GroupAccessDialog> {
                   value: op.hasAccess,
                   activeThumbColor: const Color(0xFF38BDF8),
                   activeTrackColor: const Color(0xFF0284C7),
-                  onChanged: (val) {
-                    DebugLogService.instance.record('ui.catalog.group_access.permission.toggle', fields: {'state': val ? 'allow' : 'deny', 'code': index});
-                    setState(() {
-                      op.hasAccess = val;
-                      if (!val) op.allowUnattended = false;
-                    });
-                  },
+                  onChanged: _saving
+                      ? null
+                      : (val) {
+                          DebugLogService.instance.record(
+                              'ui.catalog.group_access.permission.toggle',
+                              fields: {
+                                'state': val ? 'allow' : 'deny',
+                                'code': index
+                              });
+                          setState(() {
+                            op.hasAccess = val;
+                            if (!val) op.allowUnattended = false;
+                          });
+                        },
                 ),
               ),
             ],

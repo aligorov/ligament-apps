@@ -11,6 +11,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../api/client.dart';
 import '../models/ice_server_config.dart';
 import 'input_injector.dart';
+import 'link_display_host.dart';
 import 'link_host_readiness.dart';
 import 'link_host_recorder.dart';
 import 'link_spool_storage.dart';
@@ -22,6 +23,7 @@ import 'support_service.dart'
         resolveNonCollidingFilePath,
         supportDebugMessageType;
 import '../models/link_control_messages.dart';
+import '../models/link_display.dart';
 import '../models/link_session_policy.dart';
 
 void _linkLog(String event,
@@ -1020,10 +1022,8 @@ Future<void> _runConnectedLinkHostWorker(
                   });
             }
           },
-    policy: LinkSessionPolicy.fromWire(
-      offer['dlp'],
-      desktopScope: offer['desktop_scope']?.toString(),
-    ),
+    policy: LinkSessionPolicy.fromOffer(offer),
+    onDisplayExit: () => unawaited(session.reject('host_local_disconnect')),
     recordingConfig: recordingConfig,
   );
   state.bindChatSender(peer.sendChatMessage);
@@ -1170,6 +1170,9 @@ Future<void> _runConnectedLinkHostWorker(
   } finally {
     timer.cancel();
     DebugLogService.instance.record('link.shutdown.begin');
+    // Restore displays and stop new capture/input before a slow Recorder tail.
+    // The recorder still owns its queued frames and drains them below.
+    await peer.close();
     final isTailFlushed = await recorder?.stop(reason: 'session_ended') ?? true;
     DebugLogService.instance.record(
         isTailFlushed ? 'link.recorder.tail_saved' : 'link.recorder.tail_unconfirmed');
@@ -1235,6 +1238,15 @@ class _LinkActiveFileDownload {
   int receivedBytes = 0;
   int receivedChunks = 0;
   Timer? stallTimer;
+
+  Future<void> discard() async {
+    try {
+      await sink?.close();
+    } catch (_) {}
+    try {
+      await partFile?.delete();
+    } catch (_) {}
+  }
 }
 
 /// A restarted host reuses the scoped relay credential only with the original
@@ -1265,6 +1277,7 @@ Future<LinkRecordingConfig> resolveHostRecording(String sessionId, Object? raw) 
 class FlutterLinkHostPeer implements LinkHostPeer {
   FlutterLinkHostPeer({
     this.debugSessionId,
+    this.onDisplayExit,
     this.onConnected,
     this.onControlInputObserved,
     this.onDesktopChanged,
@@ -1284,6 +1297,8 @@ class FlutterLinkHostPeer implements LinkHostPeer {
 
   final String? debugSessionId;
   final VoidCallback? onConnected;
+  final VoidCallback? onDisplayExit;
+  LinkDisplayHost? _display;
 
   void _peerLog(String event,
       {Object? error, Map<String, Object?> fields = const {}}) {
@@ -1362,6 +1377,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
   bool _pendingScreenSwitch = false;
   String? _pendingScreenId;
   final Map<String, _LinkActiveFileDownload> _activeDownloads = {};
+  final Set<String> _outgoingFiles = {};
   final List<Map<String, dynamic>> _pendingChatMessages = [];
   Timer? _hostClipboardWatcherTimer;
   String? _lastSentHostClipboardText;
@@ -1659,6 +1675,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       return;
     }
     _switchingScreen = true;
+    var switched = false;
     _peerLog('link.capture.switch',
         fields: {'result': 'begin', 'screen_id': screenId});
     try {
@@ -1700,31 +1717,20 @@ class FlutterLinkHostPeer implements LinkHostPeer {
               matched = sources[idx];
             }
           }
-          if (matched != null) {
-            targetScreenId = matched.id;
-          }
+          if (matched == null) return;
+          targetScreenId = matched.id;
+        } else {
+          return;
         }
       } catch (e) {
         _peerLog('link.exception',
             error: e,
             fields: {'phase': 'switch_screen_resolve', 'result': 'failed'});
+        return;
       }
 
-      // 2. Немедленно переключаем целевой монитор для Recorder и инъектора ввода
-      _selectedScreenId = targetScreenId;
-      _screenRect =
-          InputInjector.instance.getMonitorRectForSource(targetScreenId);
-      InputInjector.instance.setActiveMonitorRect(_screenRect);
-      _peerLog('link.capture.monitor', fields: {
-        'screen_id': targetScreenId,
-        'x': _screenRect?.x,
-        'y': _screenRect?.y,
-        'width': _screenRect?.width,
-        'height': _screenRect?.height,
-      });
-      unawaited(_captureRecorderSnapshot('keyframe'));
-
-      // 3. Останавливаем старый видеотрек ДО открытия нового потока:
+      if (_closed || _peer == null) return;
+      // Останавливаем старый видеотрек ДО открытия нового потока:
       // в flutter_webrtc деструктор старого RTCDesktopCapturer вызывает OnStop(),
       // который безусловно останавливает loopback_capturer_ и освобождает DXGI.
       final oldStream = _stream;
@@ -1769,6 +1775,8 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           if (newStream.getVideoTracks().isNotEmpty) {
             break;
           }
+          await newStream.dispose();
+          newStream = null;
         } catch (e) {
           _peerLog('link.exception',
               error: e, fields: {'phase': 'switch_screen', 'result': 'failed'});
@@ -1783,7 +1791,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         await Future<void>.delayed(Duration(milliseconds: delayMs));
       }
 
-      if (newStream == null) {
+      if (newStream == null || newStream.getVideoTracks().isEmpty) {
         return;
       }
 
@@ -1811,6 +1819,23 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           }
         }
       }
+
+      if (_videoSender == null || _closed) {
+        await newStream.dispose();
+        return;
+      }
+      // Update recorder and input coordinates only after installing the track.
+      _selectedScreenId = targetScreenId;
+      _screenRect = InputInjector.instance.getMonitorRectForSource(targetScreenId);
+      InputInjector.instance.setActiveMonitorRect(_screenRect);
+      _stream = newStream;
+      switched = true;
+      _sendControlJson({
+        'type': 'screen_switched',
+        'screen_id': targetScreenId,
+        if (_screenRect != null) 'rect': _screenRect!.toJson(),
+      });
+      unawaited(_captureRecorderSnapshot('keyframe'));
 
       final newAudioTracks = newStream.getAudioTracks();
       if (newAudioTracks.isNotEmpty) {
@@ -1863,31 +1888,18 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         await newStream.addTrack(track, addToNative: false);
       }
 
-      _stream = newStream;
-
-      final control = _control;
-      if (control != null && !_closed) {
-        final ack = {
-          'type': 'screen_switched',
-          'screen_id': targetScreenId,
-          if (_screenRect != null) 'rect': _screenRect!.toJson(),
-        };
-        final text = jsonEncode(ack);
-        try {
-          _observeDataEnqueue(control.send(RTCDataChannelMessage(text)),
-              supportDebugMessageType(ack['type']), utf8.encode(text).length);
-        } catch (e) {
-          _peerLog('link.exception',
-              error: e, fields: {'phase': 'send_screen_switched'});
-        }
-      }
       await _sendScreenList();
-      unawaited(_captureRecorderSnapshot('keyframe'));
     } catch (e) {
       _peerLog('link.exception',
           error: e, fields: {'phase': 'switch_screen', 'result': 'failed'});
     } finally {
       _switchingScreen = false;
+      if (!switched && !_closed) {
+        _sendControlJson({
+          'type': 'screen_switch_failed',
+          'screen_id': screenId,
+        });
+      }
       if (_pendingScreenSwitch && !_closed) {
         _pendingScreenSwitch = false;
         final nextId = _pendingScreenId ?? _selectedScreenId ?? '0';
@@ -1906,6 +1918,26 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     required void Function() onFailure,
   }) async {
     _allowControl = allowControl;
+    if (allowControl && policy.display.available) {
+      int? lastCommand;
+      String? lastPhase;
+      _display = LinkDisplayHost(
+        permissions: policy.display,
+        send: (report) {
+          if (report['command_id'] != lastCommand || report['phase'] != lastPhase) {
+            lastCommand = report['command_id'] as int;
+            lastPhase = report['phase'] as String;
+            _peerLog('link.display.state', fields: {
+              'result': lastPhase,
+              'operation': report['mode'],
+              'reason': report['reason'],
+            });
+          }
+          _sendControlJson(report);
+        },
+        onLocalExit: onDisplayExit ?? onFailure,
+      );
+    }
     await _peerStep('input_ready',
         () => ensureLinkHostInputReady(allowControl: allowControl));
     InputInjector.instance.setDesktopScope(policy.desktopScope);
@@ -1931,6 +1963,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           const Duration(milliseconds: 200),
           (_) {
             if (!_closed && InputInjector.instance.consumeDesktopChanged()) {
+              _display?.interrupt(LinkDisplayReason.interrupted);
               _peerLog('link.desktop.changed', fields: {'origin': 'desktop'});
               onDesktopChanged?.call();
               final screenId = _selectedScreenId ?? '0';
@@ -2001,19 +2034,29 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       }
       final prevControl = _control;
       if (prevControl != null && !identical(prevControl, channel)) {
+        _display?.interrupt(LinkDisplayReason.channelLost);
+        InputInjector.instance.setInputBlocked(false);
+        InputInjector.instance.releaseAllPressed();
+        _stopFileTransfers();
+        prevControl.onDataChannelState = null;
         prevControl.onMessage = null;
         unawaited(prevControl.close());
       }
       _control = channel;
       channel.onDataChannelState = (state) {
+        if (_closed || !identical(channel, _control)) return;
         _peerLog('link.dc.state', fields: {'dc_state': state.name});
         if (state == RTCDataChannelState.RTCDataChannelOpen) {
           markPeerConnected('data_channel');
           _sendScreenList();
           _flushPendingChatMessages();
           _startHostClipboardWatcher();
-        } else if (state == RTCDataChannelState.RTCDataChannelClosed) {
+        } else if (state == RTCDataChannelState.RTCDataChannelClosed ||
+            state == RTCDataChannelState.RTCDataChannelClosing) {
+          _display?.interrupt(LinkDisplayReason.channelLost);
+          InputInjector.instance.setInputBlocked(false);
           _stopHostClipboardWatcher();
+          _stopFileTransfers();
           if (identical(_control, channel)) {
             _control = null;
           }
@@ -2021,12 +2064,23 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         }
       };
       channel.onMessage = (message) {
-        if (_closed || message.isBinary) return;
+        if (_closed || message.isBinary || !identical(channel, _control)) return;
         try {
           final decoded = jsonDecode(message.text);
           if (decoded is Map) {
             final control = Map<String, dynamic>.from(decoded);
-            _observeInbound(control, utf8.encode(message.text).length);
+            if (control['type'] != 'display_heartbeat') {
+              _observeInbound(control, utf8.encode(message.text).length);
+            }
+            if (control['type'] == 'display_set' ||
+                control['type'] == 'display_heartbeat') {
+              if (channel.label == 'link-control-v1' &&
+                  channel.state == RTCDataChannelState.RTCDataChannelOpen &&
+                  _connectionGraceTimer == null) {
+                _display?.receive(control, ready: isRecorderReady?.call() ?? true);
+              }
+              return;
+            }
             if (control['type'] == 'ping') {
               try {
                 final text = jsonEncode({
@@ -2053,12 +2107,16 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       };
     };
     peer.onConnectionState = (state) {
+      if (_closed) return;
       _peerLog('link.pc.state', fields: {'pc_state': state.name});
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         markPeerConnected('pc_state');
       } else if (state ==
               RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
           state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        _display?.interrupt(LinkDisplayReason.channelLost);
+        InputInjector.instance.setInputBlocked(false);
+        InputInjector.instance.releaseAllPressed();
         _peerLog('link.pc.grace', fields: {
           'result': 'scheduled',
           'timeout_ms': connectionGracePeriod.inMilliseconds
@@ -2072,6 +2130,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           }
         });
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
+        unawaited(close());
         _connectionGraceTimer?.cancel();
         _connectionGraceTimer = null;
         onFailure();
@@ -2254,7 +2313,8 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       return true;
     }
     if (type == 'block_input') {
-      return input['blocked'] is bool;
+      final id = input['request_id'];
+      return input['blocked'] is bool && (id == null || (id is int && id > 0));
     }
     if (type == 'text_input') {
       final text = input['text'];
@@ -2282,7 +2342,9 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           filename.isNotEmpty &&
           (size == null ||
               (size is int && size >= 0 && size <= _maxFileTransferBytes)) &&
-          (chunks == null || (chunks is int && chunks > 0 && chunks <= 65536));
+          (chunks == null ||
+              (chunks is int && chunks <= 65536 &&
+                  (chunks > 0 || (chunks == 0 && size == 0))));
     }
     if (type == 'file_chunk') {
       final id = input['transfer_id'] ?? input['id'];
@@ -2295,7 +2357,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           data is String &&
           data.isNotEmpty;
     }
-    if (type == 'file_end') {
+    if (type == 'file_end' || type == 'file_reject') {
       final id = input['transfer_id'] ?? input['id'];
       return id is String && id.isNotEmpty;
     }
@@ -2314,12 +2376,20 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     if (type == 'fs_mkdir') {
       final p = input['path'];
       final name = input['name'];
-      return p is String && p.isNotEmpty && name is String && name.isNotEmpty;
+      return p is String && p.isNotEmpty && name is String &&
+          name.trim().isNotEmpty && name != '.' && name != '..' &&
+          !name.contains(RegExp(r'[/\\]'));
     }
     return false;
   }
 
   void _executeInput(Map<String, dynamic> input) {
+    final unblocking = input['type'] == 'block_input' && input['blocked'] == false;
+    if (!unblocking && _display?.pauseInput == true &&
+        !const {'key_up', 'mouse_up', 'screen_list', 'get_screens',
+          'chat_ack', 'chat_sync', 'chat_message', 'file_reject'}.contains(input['type'])) {
+      return;
+    }
     if (_closed || !policy.allows(input, allowControl: _allowControl)) {
       if (input['type'] == 'mouse_move') _mousePolicyBlocked++;
       if (input['type'] != 'mouse_move') {
@@ -2332,7 +2402,13 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       return;
     }
     final type = input['type'];
-    if (type != 'chat_message' &&
+    if (type == 'file_reject') {
+      final id = (input['transfer_id'] ?? input['id']) as String;
+      _outgoingFiles.remove(id);
+      _discardFile(id, notify: false);
+      return;
+    }
+    if (!unblocking && type != 'chat_message' &&
         type != 'chat_sync' &&
         type != 'chat_ack' &&
         type != 'screen_list' &&
@@ -2422,7 +2498,13 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       } else if (type == 'key_down' || type == 'key_up') {
         LinkKeyMessage.tryParse(input)?.inject(injector.keyAction);
       } else if (type == 'hotkey') {
-        injector.triggerHotkey(input['action'] as String);
+        final action = input['action'] as String;
+        if (action == 'ctrl_alt_del' &&
+            (policy.desktopScope != 'system_console' || !injector.hasWindowsSecurityShortcut)) {
+          _sendControlJson({'type': 'input_error', 'reason': 'shortcut_unavailable'});
+          return;
+        }
+        unawaited(injector.triggerHotkey(action));
       } else if (type == 'text_input') {
         unawaited(_handleTextInput(input['text']?.toString() ?? ''));
       } else if (type == 'screen_list' || type == 'get_screens') {
@@ -2458,8 +2540,12 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           Clipboard.setData(ClipboardData(text: text));
         }
       } else if (type == 'clipboard_get') {
+        if (LinkWindowsSecurity.isSensitiveClipboard()) return;
         Clipboard.getData(Clipboard.kTextPlain).then((clip) {
-          if (_closed || !policy.allowClipboardOut || !_allowControl) return;
+          if (_closed || !policy.allowClipboardOut || !_allowControl ||
+              LinkWindowsSecurity.isSensitiveClipboard() || _display?.pauseInput == true) {
+            return;
+          }
           final text = clip?.text ?? '';
           if (text.length > LinkSessionPolicy.maxClipboardLength) return;
           _lastSentHostClipboardText = text;
@@ -2482,10 +2568,13 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         });
       } else if (type == 'block_input') {
         final blocked = input['blocked'] == true;
-        injector.setInputBlocked(blocked);
+        final applied = (!blocked || _display?.busy != true) &&
+            injector.setInputBlocked(blocked);
         _sendControlJson({
           'type': 'block_input_ack',
-          'blocked': blocked,
+          if (input['request_id'] != null) 'request_id': input['request_id'],
+          'blocked': applied && blocked,
+          if (!applied) 'error': 'input_rejected',
         });
       }
     } catch (error) {
@@ -2494,6 +2583,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       if (type == 'block_input') {
         _sendControlJson({
           'type': 'block_input_ack',
+          if (input['request_id'] != null) 'request_id': input['request_id'],
           'blocked': false,
           'error': 'input_rejected',
         });
@@ -2510,11 +2600,17 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     if (!policy.allowClipboardOut) return;
     _hostClipboardWatcherTimer =
         Timer.periodic(const Duration(milliseconds: 750), (_) async {
-      if (_closed || !_allowControl || !policy.allowClipboardOut) return;
+      if (_closed || !_allowControl || !policy.allowClipboardOut ||
+          _display?.pauseInput == true || !(isRecorderReady?.call() ?? true)) {
+        return;
+      }
       if (LinkWindowsSecurity.isSensitiveClipboard()) return;
       try {
         final clip = await Clipboard.getData(Clipboard.kTextPlain);
-        if (LinkWindowsSecurity.isSensitiveClipboard()) return;
+        if (_closed || _display?.pauseInput == true || !(isRecorderReady?.call() ?? true) ||
+            LinkWindowsSecurity.isSensitiveClipboard()) {
+          return;
+        }
         final text = clip?.text;
         if (text != null &&
             text.isNotEmpty &&
@@ -2650,6 +2746,23 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     }
   }
 
+  void _stopFileTransfers() {
+    _outgoingFiles.clear();
+    for (final id in _activeDownloads.keys.toList()) {
+      _discardFile(id, notify: false);
+    }
+  }
+
+  void _discardFile(String id, {bool notify = true}) {
+    final dl = _activeDownloads.remove(id);
+    if (dl == null) return;
+    dl.stallTimer?.cancel();
+    unawaited(dl.discard());
+    if (notify) {
+      _sendControlJson({'type': 'file_ack', 'transfer_id': id, 'ok': false});
+    }
+  }
+
   void _handleFileStart(Map<String, dynamic> input) {
     final transferId =
         input['transfer_id']?.toString() ?? input['id']?.toString() ?? '';
@@ -2661,7 +2774,8 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     final destDir = input['dest_dir']?.toString();
     if (size < 0 ||
         size > _maxFileTransferBytes ||
-        totalChunks <= 0 ||
+        (totalChunks <= 0 && size != 0) ||
+        _activeDownloads.containsKey(transferId) ||
         _activeDownloads.length >= _maxConcurrentDownloads) {
       _sendControlJson({
         'type': 'file_ack',
@@ -2670,24 +2784,20 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       });
       return;
     }
-    final existing = _activeDownloads.remove(transferId);
-    existing?.stallTimer?.cancel();
-    try {
-      existing?.sink?.close();
-    } catch (_) {}
-
     File? partFile;
     IOSink? sink;
     _DigestAccumulator? hashOutput;
     ByteConversionSink? hashInput;
     try {
       final tempDir = Directory.systemTemp;
-      partFile = File('${tempDir.path}${Platform.pathSeparator}link_dl_$transferId.part');
+      partFile = File('${tempDir.path}${Platform.pathSeparator}link_dl_${DateTime.now().microsecondsSinceEpoch}.part');
       sink = partFile.openWrite(mode: FileMode.write);
       hashOutput = _DigestAccumulator();
       hashInput = crypto.sha256.startChunkedConversion(hashOutput);
     } catch (e) {
       _peerLog('link.exception', error: e, fields: {'phase': 'file_start_sink', 'result': 'failed'});
+      _sendControlJson({'type': 'file_ack', 'transfer_id': transferId, 'ok': false});
+      return;
     }
 
     final dl = _LinkActiveFileDownload(
@@ -2702,19 +2812,11 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       hashOutput: hashOutput,
       hashInput: hashInput,
     );
-    dl.stallTimer = Timer(_downloadStallTimeout, () {
-      _activeDownloads.remove(transferId);
-      try {
-        dl.sink?.close();
-        if (dl.partFile != null && dl.partFile!.existsSync()) dl.partFile!.deleteSync();
-      } catch (_) {}
-      _sendControlJson({
-        'type': 'file_ack',
-        'transfer_id': transferId,
-        'ok': false,
-      });
-    });
+    dl.stallTimer = Timer(_downloadStallTimeout, () => _discardFile(transferId));
     _activeDownloads[transferId] = dl;
+    unawaited(sink.done.catchError((Object error) {
+      if (_activeDownloads[transferId] == dl) _discardFile(transferId);
+    }));
     _peerLog('link.file_transfer.start', fields: {
       'transfer_id': transferId,
       'direction': 'incoming',
@@ -2735,51 +2837,22 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     if (dl == null || base64Data.isEmpty) return;
     try {
       final bytes = base64Decode(base64Data);
-      if (chunkIndex < 0 || chunkIndex >= dl.totalChunks) return;
-      dl.receivedBytes += bytes.length;
-      dl.receivedChunks++;
-      if (dl.receivedBytes > _maxFileTransferBytes) {
-        _activeDownloads.remove(transferId)?.stallTimer?.cancel();
-        try {
-          dl.sink?.close();
-          if (dl.partFile != null && dl.partFile!.existsSync()) dl.partFile!.deleteSync();
-        } catch (_) {}
-        _sendControlJson({
-          'type': 'file_ack',
-          'transfer_id': transferId,
-          'ok': false,
-        });
+      if (chunkIndex != dl.receivedChunks || chunkIndex >= dl.totalChunks ||
+          dl.receivedBytes + bytes.length > dl.totalSize) {
+        _discardFile(transferId);
         return;
       }
+      dl.receivedBytes += bytes.length;
+      dl.receivedChunks++;
       dl.sink?.add(bytes);
       dl.hashInput?.add(bytes);
       dl.stallTimer?.cancel();
-      dl.stallTimer = Timer(_downloadStallTimeout, () {
-        _activeDownloads.remove(transferId);
-        try {
-          dl.sink?.close();
-          if (dl.partFile != null && dl.partFile!.existsSync()) dl.partFile!.deleteSync();
-        } catch (_) {}
-        _sendControlJson({
-          'type': 'file_ack',
-          'transfer_id': transferId,
-          'ok': false,
-        });
-      });
+      dl.stallTimer = Timer(_downloadStallTimeout, () => _discardFile(transferId));
     } catch (error) {
       _peerLog('link.exception',
           error: error,
           fields: {'phase': 'handle_file_chunk', 'result': 'failed'});
-      _activeDownloads.remove(transferId)?.stallTimer?.cancel();
-      try {
-        dl.sink?.close();
-        if (dl.partFile != null && dl.partFile!.existsSync()) dl.partFile!.deleteSync();
-      } catch (_) {}
-      _sendControlJson({
-        'type': 'file_ack',
-        'transfer_id': transferId,
-        'ok': false,
-      });
+      _discardFile(transferId);
     }
   }
 
@@ -2792,10 +2865,12 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     try {
       await dl.sink?.flush();
       await dl.sink?.close();
-    } catch (_) {}
-    try {
       dl.hashInput?.close();
-    } catch (_) {}
+    } catch (_) {
+      await dl.discard();
+      _sendControlJson({'type': 'file_ack', 'transfer_id': transferId, 'ok': false});
+      return;
+    }
 
     final endChecksum = input['checksum']?.toString();
     final checksum = (endChecksum != null && endChecksum.isNotEmpty)
@@ -2803,7 +2878,9 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         : dl.expectedChecksum;
     final computedChecksum = dl.hashOutput?.digest?.toString();
 
-    if (checksum != null && computedChecksum != null && checksum != computedChecksum) {
+    if (_closed || dl.receivedBytes != dl.totalSize ||
+        dl.receivedChunks != dl.totalChunks ||
+        (checksum != null && checksum != computedChecksum)) {
       try {
         if (dl.partFile != null && await dl.partFile!.exists()) await dl.partFile!.delete();
       } catch (_) {}
@@ -2835,9 +2912,9 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         await dir.create(recursive: true);
       }
       targetPath = resolveNonCollidingFilePath(dir.path, dl.filename);
-      if (dl.partFile != null && await dl.partFile!.exists()) {
-        await dl.partFile!.rename(targetPath);
-      }
+      final part = dl.partFile;
+      if (part == null || _closed) throw StateError('transfer_interrupted');
+      await part.rename(targetPath);
       if (!kIsWeb && Platform.isWindows) {
         try {
           await File('$targetPath:Zone.Identifier')
@@ -3048,12 +3125,28 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       _sendControlJson({'type': 'file_reject', 'transfer_id': transferId, 'reason': 'policy_or_invalid_path'});
       return;
     }
+    if (!_outgoingFiles.add(transferId)) return;
+    try {
+      await _sendRequestedFile(transferId, remotePath);
+    } catch (error) {
+      _peerLog('link.exception', error: error,
+          fields: {'phase': 'download_file', 'result': 'failed'});
+      if (_outgoingFiles.contains(transferId)) {
+        _sendControlJson({'type': 'file_reject', 'transfer_id': transferId, 'reason': 'read_failed'});
+      }
+    } finally {
+      _outgoingFiles.remove(transferId);
+    }
+  }
+
+  Future<void> _sendRequestedFile(String transferId, String remotePath) async {
     final file = File(remotePath);
     if (!await file.exists()) {
       _sendControlJson({'type': 'file_reject', 'transfer_id': transferId, 'reason': 'not_found'});
       return;
     }
     final totalSize = await file.length();
+    if (!_outgoingFiles.contains(transferId)) return;
     if (totalSize > _maxFileTransferBytes) {
       _sendControlJson({'type': 'file_reject', 'transfer_id': transferId, 'reason': 'file_too_large'});
       return;
@@ -3086,10 +3179,11 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     int sentBytes = 0;
     int chunkIndex = 0;
     try {
-      while (sentBytes < totalSize && !_closed) {
+      while (sentBytes < totalSize && _outgoingFiles.contains(transferId)) {
         final toRead = min(chunkSize, totalSize - sentBytes);
         final chunkBytes = await raf.read(toRead);
-        if (chunkBytes.isEmpty) break;
+        if (!_outgoingFiles.contains(transferId)) return;
+        if (chunkBytes.isEmpty) throw StateError('source_changed');
         hashInput.add(chunkBytes);
         final b64 = base64Encode(chunkBytes);
         _sendControlJson({
@@ -3105,7 +3199,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           if (control != null) {
             int buf = control.bufferedAmount ?? 0;
             if (buf > 1024 * 1024) {
-              while (buf > 256 * 1024 && !_closed) {
+              while (buf > 256 * 1024 && _outgoingFiles.contains(transferId)) {
                 await Future.delayed(const Duration(milliseconds: 15));
                 try {
                   buf = await control.getBufferedAmount();
@@ -3121,6 +3215,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         }
       }
       hashInput.close();
+      if (!_outgoingFiles.contains(transferId)) return;
       final checksum = hashOutput.digest?.toString() ?? '';
       _sendControlJson({
         'type': 'file_end',
@@ -3143,7 +3238,8 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         f.deleteSync();
       } else {
         final d = Directory(path);
-        if (d.existsSync()) d.deleteSync(recursive: true);
+        if (!d.existsSync()) throw const FileSystemException('Target not found');
+        d.deleteSync(recursive: true);
       }
       _sendControlJson({
         'type': 'fs_action_ack',
@@ -3173,8 +3269,21 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     final name = input['name']?.toString() ?? '';
     if (path.isEmpty || name.isEmpty) return;
     try {
+      final parent = Directory(path);
+      if (!parent.existsSync()) throw const FileSystemException('Folder not found');
       final newDir = Directory('$path${Platform.pathSeparator}$name');
-      newDir.createSync(recursive: true);
+      if (newDir.existsSync()) {
+        _sendControlJson({
+          'type': 'fs_action_ack',
+          'req_id': reqId,
+          'request_id': reqId,
+          'action': 'mkdir',
+          'ok': false,
+          'error': 'folder_exists',
+        });
+        return;
+      }
+      newDir.createSync();
       _sendControlJson({
         'type': 'fs_action_ack',
         'req_id': reqId,
@@ -3246,13 +3355,17 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         .addCandidate(RTCIceCandidate(value, mid as String?, index as int?));
   }
 
+  Future<void>? _closing;
+
   @override
-  Future<void> close() async {
-    if (_closed) return;
+  Future<void> close() => _closing ??= _closeOnce();
+
+  Future<void> _closeOnce() async {
+    _closed = true;
+    final displayStopped = _display?.close();
     _stopHostClipboardWatcher();
     _flushMouseSummary();
     _peerLog('link.peer.close', fields: {'result': 'begin'});
-    _closed = true;
     _connectionGraceTimer?.cancel();
     _connectionGraceTimer = null;
     _recorderFrameTimer?.cancel();
@@ -3267,19 +3380,17 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     _audioSender = null;
     InputInjector.instance.setKeepSessionAwake(false);
     InputInjector.instance.setDesktopScope('interactive');
-    for (final dl in _activeDownloads.values) {
-      dl.stallTimer?.cancel();
-    }
-    _activeDownloads.clear();
+    _stopFileTransfers();
     _pendingChatMessages.clear();
-    final control = _control;
-    _control = null;
-    if (control != null) {
-      control.onMessage = null;
-      await control.close();
-    }
     InputInjector.instance.setInputBlocked(false);
     InputInjector.instance.releaseAllPressed();
+    final control = _control;
+    _control = null;
+    if (control != null) control.onMessage = null;
+    await displayStopped;
+    if (control != null) {
+      await control.close();
+    }
     InputInjector.instance.setActiveMonitorRect(null);
     final stream = _stream;
     _stream = null;

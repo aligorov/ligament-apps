@@ -237,6 +237,57 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('active host toggles chat, sends by button and enter, and disconnects once',(tester)async{
+    final native=_NativeWindow()..install();
+    final messages=<Map<String,dynamic>>[];
+    var closes=0;
+    final state=LinkHostWorkerState()
+      ..showSession(_id,'control','Operator',type:'unattended',recording:true)
+      ..bindChatSender(messages.add)
+      ..setDisconnectHandler(()=>closes++)
+      ..markActive();
+    await _mount(tester,state);
+    await tester.tap(find.text('Чат'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField),'button');
+    await tester.tap(find.byTooltip('Отправить'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField),'enter');
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pumpAndSettle();
+    expect(messages.map((m)=>m['text']),['button','enter']);
+    await tester.tap(find.text('Закрыть чат'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField),findsNothing);
+    native.calls.clear();
+    await tester.tap(find.text('Свернуть в трей'));
+    await tester.pump();
+    expect(native.methods,contains('hide'));
+    final listener=tester.state(find.byType(LinkHostOverlay)) as TrayListener;
+    listener.onTrayMenuItemClick(MenuItem(key:'show',label:'Show'));
+    await tester.pump();
+    expect(native.methods,containsAllInOrder(['show','focus']));
+    await tester.tap(find.text('Отключить'));
+    await tester.pump();
+    expect(closes,1);
+    listener.onTrayMenuItemClick(MenuItem(key:'disconnect',label:'Disconnect'));
+    expect(closes,1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('tray disconnect ends an active session',(tester)async{
+    _NativeWindow().install();
+    final state=LinkHostWorkerState()
+      ..showSession(_id,'control','Operator',type:'unattended')
+      ..markActive();
+    await _mount(tester,state);
+    final listener=tester.state(find.byType(LinkHostOverlay)) as TrayListener;
+    listener.onTrayMenuItemClick(MenuItem(key:'disconnect',label:'Disconnect'));
+    await tester.pump();
+    expect(state.phase,LinkHostWorkerPhase.closing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('native minimize, tray restore and close use production listeners',
       (tester) async {
     final native = _NativeWindow()..install();

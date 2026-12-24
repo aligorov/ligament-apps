@@ -37,13 +37,87 @@ class _CatalogAuthState extends ChangeNotifier implements AuthState {
   bool get isLinkOperator => false;
 
   @override
-  Future<void> loadLinkHosts() async {}
+  Future<void> loadLinkHosts() async {
+    refreshes++;
+  }
+
+  int refreshes = 0;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 void main() {
+  for (final interactive in [false, true]) {
+    testWidgets('console picker with active username = $interactive',
+        (tester) async {
+      final host = <String, dynamic>{
+        'id': 'agent',
+        'hostname': 'CONSOLE-TEST',
+        'ad_ou': 'QA',
+        'group_name': 'Lab',
+        'is_online': true,
+        'os_family': 'windows',
+        'console_allowed': true,
+        'console_profile': 'work',
+        'allow_display_privacy': true,
+        'allow_display_standby': true,
+        if (interactive) 'interactive_username': 'user',
+      };
+      final auth = _CatalogAuthState([host]);
+      await tester.pumpWidget(ChangeNotifierProvider<AuthState>.value(
+        value: auth,
+        child: const MaterialApp(home: LinkCatalogScreen()),
+      ));
+      await tester.pump();
+      for (final label in ['QA', 'Lab']) {
+        await tester.tap(find.text(label).first);
+        await tester.pumpAndSettle();
+      }
+      Future<void> open() async {
+        await tester.tap(find.text('Подключить'));
+        await tester.pumpAndSettle();
+        if (interactive) {
+          expect(find.text('Режим подключения к ПК'), findsOneWidget);
+          await tester.tap(find.textContaining('В консоль Winlogon'));
+          await tester.pumpAndSettle();
+        }
+        expect(find.text('Физические экраны'), findsOneWidget);
+        expect(find.text('Без изменений'), findsOneWidget);
+        expect(find.text('Скрыть изображение'), findsOneWidget);
+        expect(find.text('Режим ожидания'), findsOneWidget);
+        expect(find.textContaining('Ctrl+Alt+F11'), findsNothing);
+      }
+
+      await open();
+      for (final name in ['Скрыть изображение', 'Режим ожидания']) {
+        await tester.tap(find.text(name));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Ctrl+Alt+F11'), findsOneWidget);
+      }
+      await tester.tap(find.text('Отмена'));
+      await tester.pumpAndSettle();
+      expect(find.text('Подключить'), findsOneWidget);
+      await open();
+      await tester.tap(find.text('Отмена'));
+      await tester.pumpAndSettle();
+      host['active_session'] = {
+        'status': 'active',
+        'operator_username': 'alice'
+      };
+      final refreshes = auth.refreshes;
+      await tester.tap(find.text('Подключить'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('alice'), findsOneWidget);
+      await tester.tap(find.text('Проверить снова'));
+      await tester.pumpAndSettle();
+      expect(auth.refreshes, refreshes + 1);
+      expect(find.text('Режим подключения к ПК'), findsNothing);
+      expect(find.text('Физические экраны'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      auth.dispose();
+    });
+  }
   testWidgets('nonempty stale inventory exposes error and unknown status',
       (tester) async {
     final auth = _CatalogAuthState([

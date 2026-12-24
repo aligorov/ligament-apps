@@ -1,3 +1,5 @@
+import 'link_display.dart';
+
 /// Host-side authorization. Missing or malformed flags deny clipboard access.
 class LinkSessionPolicy {
   const LinkSessionPolicy({
@@ -5,9 +7,19 @@ class LinkSessionPolicy {
     this.allowClipboardOut = false,
     this.allowFileTransfer = false,
     this.desktopScope = 'interactive',
+    this.display = const LinkDisplayPermissions(),
   });
 
-  factory LinkSessionPolicy.fromWire(Object? value, {String? desktopScope}) {
+  factory LinkSessionPolicy.fromOffer(Map<String, dynamic> offer) {
+    final scope = offer['desktop_scope'];
+    return LinkSessionPolicy.fromWire(offer['dlp'],
+        desktopScope: scope is String ? scope : 'interactive',
+        display: LinkDisplayPermissions.session(offer, host: true));
+  }
+
+  factory LinkSessionPolicy.fromWire(Object? value,
+      {String? desktopScope,
+      LinkDisplayPermissions display = const LinkDisplayPermissions()}) {
     if (value is! Map) {
       return LinkSessionPolicy(
         desktopScope: desktopScope ?? 'interactive',
@@ -17,7 +29,11 @@ class LinkSessionPolicy {
       allowClipboardIn: value['allow_clipboard_in'] == true,
       allowClipboardOut: value['allow_clipboard_out'] == true,
       allowFileTransfer: value['allow_file_transfer'] == true,
-      desktopScope: (value['desktop_scope'] as String?) ?? desktopScope ?? 'interactive',
+      desktopScope: desktopScope ??
+          (value['desktop_scope'] == 'system_console'
+              ? 'system_console'
+              : 'interactive'),
+      display: display,
     );
   }
 
@@ -25,6 +41,7 @@ class LinkSessionPolicy {
   final bool allowClipboardOut;
   final bool allowFileTransfer;
   final String desktopScope;
+  final LinkDisplayPermissions display;
   static const maxClipboardLength = 65536;
 
   bool allows(Map<String, dynamic> input, {required bool allowControl}) {
@@ -49,6 +66,7 @@ class LinkSessionPolicy {
       case 'file_start':
       case 'file_chunk':
       case 'file_end':
+      case 'file_reject':
       case 'fs_list':
       case 'fs_list_ack':
       case 'fs_download_start':

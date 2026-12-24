@@ -313,6 +313,29 @@ void main() {
     expect((sent.single['payload'] as Map)['reason'], 'invalid_offer');
   });
 
+  test('Link file boundaries and cancellation validate the wire contract', () {
+    const limit = 1024 * 1024 * 1024;
+    bool valid(int size, int chunks) => LinkHostSession.isValidControlInput({
+          'type': 'file_start',
+          'transfer_id': 'unit-1',
+          'filename': 'test.dat',
+          'size': size,
+          'total_chunks': chunks,
+        });
+    expect(valid(0, 0), isTrue);
+    expect(valid(1, 0), isFalse);
+    expect(valid(4, 1), isTrue);
+    expect(valid(limit, 32768), isTrue);
+    expect(valid(limit + 1, 32769), isFalse);
+    expect(valid(-1, 1), isFalse);
+    expect(LinkHostSession.isValidControlInput({
+      'type': 'file_reject', 'transfer_id': 'unit-1',
+    }), isTrue);
+    expect(LinkHostSession.isValidControlInput({
+      'type': 'file_reject', 'transfer_id': '',
+    }), isFalse);
+  });
+
   test('control offer requires the negotiated DataChannel media section',
       () async {
     final peer = _FakeLinkHostPeer();

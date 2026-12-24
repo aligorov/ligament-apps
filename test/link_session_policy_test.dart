@@ -106,6 +106,10 @@ void main() {
         policyWithoutFiles.allows({'type': 'file_start'}, allowControl: true),
         isFalse);
     for (final fsType in [
+      'file_reject',
+      'file_start',
+      'file_chunk',
+      'file_end',
       'fs_list',
       'fs_list_ack',
       'fs_download_start',

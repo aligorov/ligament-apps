@@ -16,6 +16,7 @@ add_executable(${BINARY_NAME} WIN32
   "Runner.rc"
   "runner.exe.manifest"
   "input_block.cpp"
+  "link_display.cpp"
   "link_agent_binding_bridge.cpp"
   "link_host_bridge.cpp"
 )
@@ -23,6 +24,9 @@ add_executable(${BINARY_NAME} WIN32
 # Apply the standard set of build settings. This can be removed for applications
 # that need different build settings.
 apply_standard_settings(${BINARY_NAME})
+if(MSVC)
+  set_source_files_properties("link_display.cpp" PROPERTIES COMPILE_OPTIONS "/utf-8")
+endif()
 
 # Add preprocessor definitions for the build version.
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION=\"${FLUTTER_VERSION}\"")

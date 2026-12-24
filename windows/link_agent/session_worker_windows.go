@@ -151,18 +151,45 @@ type launchedProcess struct {
 	job windows.Handle
 }
 
-func startInteractiveLinkHost(pipeName string, sessionID uint32, desktopName string) (launchedProcess, error) {
+func interactiveHostPath() (string, error) {
 	executable, err := os.Executable()
 	if err != nil {
-		return launchedProcess{}, &WorkerLaunchError{
-			Reason: ReasonHostWorkerLaunchFailed,
-			Err:    fmt.Errorf("link agent: locate service executable: %w", err),
-		}
+		return "", fmt.Errorf("link agent: locate service executable: %w", err)
 	}
 	appPath := filepath.Join(filepath.Dir(executable), "ligament_authenticator.exe")
-	if info, err := os.Stat(appPath); err != nil || info.IsDir() {
-		// On headless terminal servers without Flutter GUI, fall back to the agent executable
-		appPath = executable
+	if info, err := os.Stat(appPath); err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("link agent: interactive host is not installed")
+	}
+	return appPath, nil
+}
+
+// Display controls require the interactive runner. A recording-only installation
+// has no UI worker. Never substitute the service itself for that worker.
+func ReportDisplayCapabilities(capabilities map[string]any) {
+	path, err := interactiveHostPath()
+	if err != nil {
+		return
+	}
+	// Loading an EXE as a module maps its exports without running the entry
+	// point. Require a matching runner even during a partial client update.
+	module, err := windows.LoadLibraryEx(path, 0, windows.DONT_RESOLVE_DLL_REFERENCES)
+	if err != nil {
+		return
+	}
+	defer windows.FreeLibrary(module)
+	if _, err := windows.GetProcAddress(module, "ligament_link_display_v1"); err != nil {
+		return
+	}
+	version := windows.RtlGetVersion()
+	capabilities["display_privacy_v1"] = version.BuildNumber >= 19041
+	// The local notice must cover monitors with different scaling factors.
+	capabilities["display_standby_v1"] = version.BuildNumber >= 15063
+}
+
+func startInteractiveLinkHost(pipeName string, sessionID uint32, desktopName string) (launchedProcess, error) {
+	appPath, err := interactiveHostPath()
+	if err != nil {
+		return launchedProcess{}, &WorkerLaunchError{Reason: ReasonHostWorkerNotInstalled, Err: err}
 	}
 	app, err := windows.UTF16PtrFromString(appPath)
 	if err != nil {
@@ -527,9 +554,6 @@ func (p *windowsSessionWorkerProcess) Close() error {
 	p.closed = true
 	pipe, process, job := p.pipe, p.process, p.job
 	p.pipe, p.process, p.job = 0, 0, 0
-	if job != 0 {
-		_ = windows.TerminateJobObject(job, 1)
-	}
 	// Acquiring the write lock waits for in-flight nonblocking pipe I/O. Close
 	// the pipe before unlocking so no later operation can snapshot a stale handle.
 	if pipe != 0 {
@@ -537,9 +561,18 @@ func (p *windowsSessionWorkerProcess) Close() error {
 	}
 	p.mu.Unlock()
 
-	// Do not hold the mutex during the potentially long process wait.
+	// EOF makes the interactive worker close its peer and restore displays.
+	// It must keep running while the display thread confirms the wake result.
+	// A failed or hung worker still has a bounded, forced shutdown.
 	if process != 0 {
-		_, _ = windows.WaitForSingleObject(process, uint32(5*time.Second/time.Millisecond))
+		state, err := windows.WaitForSingleObject(process, uint32(5*time.Second/time.Millisecond))
+		if err != nil || state != windows.WAIT_OBJECT_0 {
+			if job != 0 {
+				_ = windows.TerminateJobObject(job, 1)
+			} else {
+				_ = windows.TerminateProcess(process, 1)
+			}
+		}
 		_ = windows.CloseHandle(process)
 	}
 	if job != 0 {
