@@ -64,11 +64,48 @@ class _DirectoryProvider extends PathProviderPlatform {
 // Retain the real logger and its sanitization without fsync latency or real
 // file futures escaping the widget's fake-async zone. Keep downloads in memory.
 final class _LogFiles extends IOOverrides {
-  _LogFiles(this.root) {
+  _LogFiles(String path) : root = normalized(path) {
     files.directory('$root/logs').createSync(recursive: true);
   }
   final String root;
   final files = MemoryFileSystem();
+
+  bool enabled = false;
+  String get logPath => '$root/logs/app-debug.log';
+
+  Future<Object?> diagnostics(MethodCall call) async {
+    final path = logPath;
+
+    if (call.method == 'getState') {
+      return {'enabled': enabled, 'path': path};
+    }
+    if (call.method == 'setEnabled') {
+      enabled = call.arguments as bool;
+      return {'enabled': enabled, 'path': path};
+    }
+    if (call.method == 'write') {
+      if (!enabled) return false;
+      final entry = Map<String, Object?>.from(call.arguments as Map);
+      final fields = <String>[
+        'event=${entry['event']}',
+        'level=${entry['level']}',
+        if (entry['error_type'] != null) 'error_type=${entry['error_type']}',
+        if (entry['error_code'] != null) 'error_code=${entry['error_code']}',
+        if (entry['os_error'] != null) 'os_error=${entry['os_error']}',
+        if (entry['context'] != null) '${entry['context']}',
+      ];
+      files
+          .file(path)
+          .writeAsStringSync('${fields.join(' ')}\n', mode: FileMode.append);
+      return true;
+    }
+    throw StateError('Unexpected diagnostics method ${call.method}');
+  }
+
+  static String normalized(String path) {
+    final local = path.replaceAll(r'\', '/');
+    return RegExp(r'^[A-Za-z]:/').hasMatch(local) ? '/$local' : local;
+  }
 
   @override
   Directory createDirectory(String path) {
@@ -77,13 +114,20 @@ final class _LogFiles extends IOOverrides {
         path == '/') {
       return files.directory('$root/transfer');
     }
-    if (path.startsWith('$root/')) return files.directory(path);
+    final local = normalized(path);
+    if (local == root || local.startsWith('$root/')) {
+      return files.directory(local);
+    }
     return super.createDirectory(path);
   }
 
   @override
-  File createFile(String path) =>
-      path.startsWith('$root/') ? files.file(path) : super.createFile(path);
+  File createFile(String path) {
+    final local = normalized(path);
+    return local.startsWith('$root/')
+        ? files.file(local)
+        : super.createFile(path);
+  }
 }
 
 class _Picker extends FilePicker {
@@ -484,7 +528,14 @@ void main() {
     directory = await Directory.systemTemp.createTemp('operator-link-tests-');
     originalDirectoryProvider = PathProviderPlatform.instance;
     originalIoOverrides = IOOverrides.current;
-    IOOverrides.global = _LogFiles(directory.path);
+    final disk = _LogFiles(directory.path);
+    IOOverrides.global = disk;
+    if (Platform.isWindows) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              const MethodChannel('com.ligament/diagnostics'),
+              disk.diagnostics);
+    }
     PathProviderPlatform.instance = _DirectoryProvider(directory.path);
     await logs.setEnabled(true);
     await logs.flush();
@@ -493,6 +544,11 @@ void main() {
   tearDownAll(() async {
     await logs.setEnabled(false);
     await logs.flush();
+    if (Platform.isWindows) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              const MethodChannel('com.ligament/diagnostics'), null);
+    }
     PathProviderPlatform.instance = originalDirectoryProvider;
     IOOverrides.global = originalIoOverrides;
     await directory.delete(recursive: true);
@@ -623,6 +679,49 @@ void main() {
       }
     });
   }
+
+  lifecycleTest(
+      'Link UI memory paths preserve Windows drive and mixed separators',
+      (tester) async {
+    final disk = _LogFiles(r'C:\Users\tester\AppData\Local\Temp\link');
+    final folder =
+        disk.createDirectory(r'C:\Users\tester\AppData\Local\Temp\link\logs');
+    expect(folder.existsSync(), isTrue);
+    final file = disk.createFile(
+        r'C:\Users\tester\AppData\Local\Temp\link/logs\app-debug.log');
+    file.writeAsStringSync('event=test.safe');
+    expect(
+        disk.files.file('${disk.root}/logs/app-debug.log').readAsStringSync(),
+        'event=test.safe');
+  });
+
+  lifecycleTest(
+      'Link UI native diagnostics retains sanitized lifecycle entries',
+      (tester) async {
+    final disk = _LogFiles(r'C:\Users\tester\AppData\Local\Temp\link');
+    const channel = MethodChannel('test/link_native_diagnostics');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, disk.diagnostics);
+    final service = DebugLogService(channel: channel, nativeWindows: true);
+    await service.setEnabled(true);
+    service.record('operator.candidate.local', fields: {
+      'http_status': 409,
+      'reason': 'recorder_queue_overflow',
+      'token': 'secret'
+    });
+    await service.flush();
+    expect(service.available, isTrue);
+    expect(service.path, disk.logPath);
+    final content = disk.files.file(disk.logPath).readAsStringSync();
+    expect(content, contains('event=operator.candidate.local'));
+    expect(content, contains('http_status=409'));
+    expect(content, contains('reason=recorder_queue_overflow'));
+    expect(content, isNot(contains('secret')));
+    await service.setEnabled(false);
+    service.dispose();
+    messenger.setMockMethodCallHandler(channel, null);
+  });
 
   Future<void> connect(
     WidgetTester tester, {
@@ -1313,7 +1412,7 @@ void main() {
       await connect(tester, mobile: mobile);
       final fs = (IOOverrides.current! as _LogFiles).files;
       List<File> files() => fs
-          .directory(directory.path)
+          .directory((IOOverrides.current! as _LogFiles).root)
           .listSync()
           .whereType<File>()
           .where((f) => f.path.endsWith('.png'))
@@ -1513,7 +1612,8 @@ void main() {
 
   Directory scratch() {
     final fs = (IOOverrides.current! as _LogFiles).files;
-    final root = fs.directory('${directory.path}/transfer');
+    final root =
+        fs.directory('${(IOOverrides.current! as _LogFiles).root}/transfer');
     if (root.existsSync()) root.deleteSync(recursive: true);
     return root..createSync(recursive: true);
   }

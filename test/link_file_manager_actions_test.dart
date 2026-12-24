@@ -11,15 +11,17 @@ import 'package:ligament_authenticator/widgets/link_file_manager_dialog.dart';
 final class _Scratch extends IOOverrides {
   final fs = MemoryFileSystem();
   bool missing = false;
+  String normalized(String path) => path.replaceAll(r'\', '/');
   @override
   Directory createDirectory(String path) {
     if (missing) return fs.directory('/missing');
-    if (path == '/' || path.startsWith('/work')) return fs.directory(path);
+    final local = normalized(path);
+    if (local == '/' || local.startsWith('/work')) return fs.directory(local);
     return fs.directory('/work');
   }
 
   @override
-  File createFile(String path) => fs.file(path);
+  File createFile(String path) => fs.file(normalized(path));
 }
 
 void main() {
@@ -119,6 +121,17 @@ void main() {
     });
     await pump(t);
   }
+
+  test(
+      'FILE memory paths accept native Windows joins without changing identity',
+      () {
+    disk.createDirectory(r'/work\local-dir').createSync();
+    expect(disk.fs.directory('/work/local-dir').existsSync(), isTrue);
+    expect(disk.createDirectory(r'\work\projects').existsSync(), isTrue);
+    expect(disk.createFile(r'\work\projects\demo.txt').readAsStringSync(),
+        'example');
+    expect(disk.createDirectory(r'/work\projects').path, '/work/projects');
+  });
 
   testWidgets(
       'FILE browse local and remote folders, refresh drives, upload and download selection',
