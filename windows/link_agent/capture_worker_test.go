@@ -7,6 +7,37 @@ import (
 	"time"
 )
 
+func TestConsoleCaptureDeadlineAndRDPIndicatorPolicy(t *testing.T) {
+	now := time.Now()
+	console := CaptureWorkerOptions{Username: "alice", LogonTime: now.Add(-time.Hour), ExpiresAt: now.Add(time.Minute)}
+	if err := console.validate(now); err != nil {
+		t.Fatalf("authorized console without indicator rejected: %v", err)
+	}
+	for _, change := range []func(*CaptureWorkerOptions){
+		func(o *CaptureWorkerOptions) { o.LogonTime = time.Time{} },
+		func(o *CaptureWorkerOptions) { o.Username = "" },
+		func(o *CaptureWorkerOptions) { o.ExpiresAt = time.Time{} },
+		func(o *CaptureWorkerOptions) { o.ExpiresAt = now.Add(-time.Second) },
+		func(o *CaptureWorkerOptions) { o.ExpiresAt = now.Add(2 * time.Hour) },
+	} {
+		invalid := console
+		change(&invalid)
+		if err := invalid.validate(now); err == nil {
+			t.Fatalf("invalid console accepted: %+v", invalid)
+		}
+	}
+	rdp := console
+	rdp.RDP = true
+	if err := rdp.validate(now); err == nil {
+		t.Fatal("RDP without its visible stop control accepted")
+	}
+	rdp.ShowIndicator = true
+	rdp.ExpiresAt = time.Time{}
+	if err := rdp.validate(now); err != nil {
+		t.Fatalf("RDP with visible stop control rejected: %v", err)
+	}
+}
+
 func TestIdleSamplingNeverDelaysFirstFrameOrResumedInput(t *testing.T) {
 	now := time.Now()
 	if idleSamplePending(30, time.Time{}, now) || idleSamplePending(0, now, now) {

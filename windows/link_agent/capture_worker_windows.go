@@ -86,13 +86,16 @@ func currentRecordingSession(expected WTSSession) string {
 	return "session_inactive"
 }
 
-// RunCaptureWorker requires the visible in-session stop control for both
-// console and RDP. It never switches to a different or protected desktop.
+// RunCaptureWorker uses Core's deadline for console recording and a visible
+// stop control for RDP. It never switches to a different or protected desktop.
 func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, targetFPS float64, quality int, options ...CaptureWorkerOptions) error {
-	if len(options) != 1 || !options[0].ShowIndicator || options[0].LogonTime.IsZero() {
-		return errors.New("recording requires a visible indicator and a verified logon")
+	if len(options) != 1 {
+		return errors.New("recording requires an authorized policy")
 	}
 	opt := options[0]
+	if err := opt.validate(time.Now()); err != nil {
+		return err
+	}
 	expected := WTSSession{SessionID: sessionID, Username: opt.Username, Domain: opt.Domain, LogonTime: opt.LogonTime, IsRDP: opt.RDP}
 	if !opt.RDP {
 		var cancel context.CancelFunc
@@ -167,15 +170,17 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 			_ = writeWorkerMessage(pipeHandle, WorkerEventMessage{Type: WorkerMsgEvent, EventKind: reason, OccurredAt: time.Now().UTC().Format(time.RFC3339Nano)})
 		}
 	}()
-	stopIndicator, err := showRecordingIndicator(ctx, opt, func(cause string) {
-		stopped <- cause
-		cancel()
-	})
-	if err != nil {
-		reason = "indicator_unavailable"
-		return err
+	if opt.ShowIndicator {
+		stopIndicator, err := showRecordingIndicator(ctx, opt, func(cause string) {
+			stopped <- cause
+			cancel()
+		})
+		if err != nil {
+			reason = "indicator_unavailable"
+			return err
+		}
+		defer stopIndicator()
 	}
-	defer stopIndicator()
 
 	var prevHash [sha256.Size]byte
 	var missing bool
@@ -195,7 +200,7 @@ func RunCaptureWorker(ctx context.Context, pipePath string, sessionID uint32, ta
 	defer ticker.Stop()
 
 	for {
-		// Take the first sample as soon as the indicator is visible, including
+		// Take the first sample as soon as authorized capture is ready, including
 		// in the low-bandwidth profile where a tick takes over three seconds.
 		if !lastSample.IsZero() {
 			select {

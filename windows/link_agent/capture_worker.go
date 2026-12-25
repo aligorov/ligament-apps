@@ -1,12 +1,13 @@
 package linkagent
 
 import (
+	"errors"
 	"image"
 	"math/bits"
 	"time"
 )
 
-// CaptureWorkerOptions binds the visible stop control to an authorized logon.
+// CaptureWorkerOptions binds recording to an authorized logon. RDP also requires a visible stop control.
 type CaptureWorkerOptions struct {
 	ShowIndicator bool
 	RDP           bool
@@ -15,6 +16,22 @@ type CaptureWorkerOptions struct {
 	Username      string
 	Domain        string
 	LogonTime     time.Time
+}
+
+func (o CaptureWorkerOptions) validate(now time.Time) error {
+	if o.LogonTime.IsZero() || o.Username == "" {
+		return errors.New("recording requires a verified logon")
+	}
+	if o.RDP {
+		if !o.ShowIndicator {
+			return errors.New("RDP recording requires a visible indicator")
+		}
+		return nil
+	}
+	if !o.ExpiresAt.After(now) || o.ExpiresAt.Sub(now) > time.Hour+time.Minute {
+		return errors.New("console recording requires a valid policy deadline")
+	}
+	return nil
 }
 
 // An idle desktop still needs an initial frame. Poll for resumed input at the

@@ -24,13 +24,13 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 	defer cancel()
 	reason := "capture_unavailable"
 
-	// Bind RDP confirmation and the visible indicator to the same logon.
+	// Bind recording and RDP confirmation to the same authorized logon.
 	expected := active.wtsSession
 	if state := currentRecordingSession(expected); state != "" {
 		return state
 	}
 	// RDP keeps its existing per-session confirmation. Console recording
-	// starts from Core's switch and still cannot capture before its indicator.
+	// starts silently from Core's explicit policy and its bounded deadline.
 	if active.captureKind != "console" {
 		notice := wtsapi.NewProc("WTSSendMessageW")
 		if err := notice.Find(); err != nil {
@@ -130,11 +130,11 @@ func (s *RDSSupervisor) runSessionRecording(ctx context.Context, wtsSessionID ui
 
 	cmdLine := fmt.Sprintf("\"%s\" --capture-worker --pipe=%s --session-id=%d --fps=%.2f --quality=%d",
 		exePath, pipeName, wtsSessionID, fps, quality)
-	cmdLine += " --recording-indicator --username-base64=" + base64.RawURLEncoding.EncodeToString([]byte(expected.Username)) +
+	cmdLine += " --username-base64=" + base64.RawURLEncoding.EncodeToString([]byte(expected.Username)) +
 		" --domain-base64=" + base64.RawURLEncoding.EncodeToString([]byte(expected.Domain)) +
 		" --logon-time=" + expected.LogonTime.UTC().Format(time.RFC3339Nano)
 	if expected.IsRDP {
-		cmdLine += " --rdp-recording"
+		cmdLine += " --rdp-recording --recording-indicator"
 	} else {
 		cmdLine += " --expires-at=" + active.expiresAt.UTC().Format(time.RFC3339Nano) +
 			" --requester-base64=" + base64.RawURLEncoding.EncodeToString([]byte(active.requesterName))
