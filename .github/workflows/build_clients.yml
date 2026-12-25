@@ -68,6 +68,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native remote mouse tests failed' }
           cmd /c "`"$vcvars`" && cl /nologo /std:c++17 /EHsc /DNOMINMAX windows\tests\link_pipe_session_test.cpp /Fe:link_pipe_session_test.exe && link_pipe_session_test.exe"
           if ($LASTEXITCODE -ne 0) { throw 'Native Link pipe session tests failed' }
+          cmd /c "`"$vcvars`" && cl /nologo /std:c++17 /EHsc /DNOMINMAX windows\tests\windows_logon_identity_test.cpp /Fe:windows_logon_identity_test.exe && windows_logon_identity_test.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows logon identity tests failed' }
 
       - name: Test credential image interfaces
         shell: pwsh

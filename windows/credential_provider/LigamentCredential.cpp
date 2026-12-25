@@ -15,7 +15,7 @@ namespace ligament {
 // GetSerialization/ReportResult идут раньше, отсюда форвард-декларация.
 static void CPLog(const wchar_t* fmt, ...);
 static void GetMachineNames(std::wstring& netBios, std::wstring& dnsDomain);
-static void GetMachineAndDomain(std::wstring& netBios, std::wstring& joinedDomain, bool& isDomainJoined);
+static bool GetMachineAndDomain(std::wstring& netBios, std::wstring& joinedDomain);
 
 // Field descriptors
 extern const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_Fields[] = {
@@ -387,7 +387,7 @@ HRESULT LigamentCredential::GetStringValue(DWORD dwFieldID, PWSTR* ppsz) {
         }
         break;
     case FID_USERNAME:
-        val = m_username;
+        val = m_usernameRaw;
         break;
     case FID_PASSWORD:
         val = m_password;
@@ -569,14 +569,12 @@ HRESULT LigamentCredential::SetStringValue(DWORD dwFieldID, PCWSTR psz) {
     switch (dwFieldID) {
     case FID_USERNAME: {
         std::wstring raw = psz;
-        // Reconstruct the previously stored name (DOMAIN\user or plain user)
-        // to detect an actual change: switching users must void the previous
-        // 2FA result, otherwise the next logon skips the second factor.
-        std::wstring prevRaw = m_domain.empty()
-            ? m_username
-            : m_domain + L"\\" + m_username;
-        if (_wcsicmp(raw.c_str(), prevRaw.c_str()) != 0) {
+        // A redraw must preserve the entered qualification. Only a genuine
+        // edit invalidates the target captured before MFA.
+        if (!WindowsIdentityEqual(raw, m_usernameRaw)) {
             ResetAuthState();
+            m_windowsIdentity = {};
+            m_windowsIdentityResolved = false;
         }
         // Split DOMAIN\user if present; a plain name clears any stale domain
         m_usernameRaw = raw; // CREDUI-упаковке нужен ввод как есть: user@dom.com ≠ dom.com\user
@@ -969,6 +967,11 @@ void LigamentCredential::TriggerFIDO2Auth() {
         return;
     }
 
+    if (!EnsureWindowsIdentity()) {
+        NotifyFieldChanged(FID_STATUS_TEXT);
+        return;
+    }
+
     if (m_authenticated) {
         m_statusText = L"Passkey уже подтвержден! Нажмите стрелку для входа";
         NotifyFieldChanged(FID_STATUS_TEXT);
@@ -1008,7 +1011,7 @@ static void SecureWipe(std::wstring& s) {
 void LigamentCredential::RunAsyncJob() {
     // 1. Забрать вход задачи и сразу затереть копии секретов в членах.
     WorkerJob job;
-    std::wstring user, domain, pass, otp;
+    std::wstring user, windowsUser, domain, pass, otp;
     EnterCriticalSection(&m_csPoll);
     job = m_job;
     m_job = JobNone;
@@ -1016,6 +1019,8 @@ void LigamentCredential::RunAsyncJob() {
     m_jobUser.clear();
     domain = m_jobDomain;
     m_jobDomain.clear();
+    windowsUser = m_jobWindowsUser;
+    m_jobWindowsUser.clear();
     pass = m_jobPass;
     otp = m_jobOtp;
     SecureWipe(m_jobPass);
@@ -1281,7 +1286,7 @@ void LigamentCredential::RunAsyncJob() {
                 // учётки может блокироваться на DC-таймаутах и не имеет
                 // права тормозить вход в Windows. Ошибка записи — тихий лог.
                 if (!stop && status == L"approved" && !ssoTicket.empty()) {
-                    WriteSsoTicketFile(domain, user, ssoTicket);
+                    WriteSsoTicketFile(domain, windowsUser, ssoTicket);
                 }
                 return;
             }
@@ -1326,13 +1331,15 @@ void LigamentCredential::RunAsyncJob() {
 // join старого воркера bounded (~8 c receive-таймаут опроса). false — поток
 // создать не удалось (задача не запущена, состояние сброшено).
 bool LigamentCredential::StartWorkerJob(WorkerJob job, const wchar_t* statusText) {
+    if (!EnsureWindowsIdentity()) return false;
     StopPollThread(); // join предыдущего воркера (если был)
 
     EnterCriticalSection(&m_csPoll);
     m_worker = WorkerState();
     m_job = job;
     m_jobUser = m_username;
-    m_jobDomain = m_domain;
+    m_jobDomain = m_windowsIdentity.domain;
+    m_jobWindowsUser = m_windowsIdentity.user;
     m_jobPass = m_password;
     if (job == JobVerifyOtp) m_jobOtp = m_otpCode;
     m_statusText = (statusText ? statusText : L"");
@@ -1347,6 +1354,7 @@ bool LigamentCredential::StartWorkerJob(WorkerJob job, const wchar_t* statusText
         m_job = JobNone;
         m_jobUser.clear();
         m_jobDomain.clear();
+        m_jobWindowsUser.clear();
         SecureWipe(m_jobPass);
         SecureWipe(m_jobOtp);
         m_worker = WorkerState();
@@ -1381,6 +1389,7 @@ void LigamentCredential::JoinPollThread() {
     m_job = JobNone;
     m_jobUser.clear();
     m_jobDomain.clear();
+    m_jobWindowsUser.clear();
     SecureWipe(m_jobPass);
     SecureWipe(m_jobOtp);
     m_worker = WorkerState();
@@ -1475,8 +1484,17 @@ HRESULT LigamentCredential::GetSerialization(
         return S_OK;
     }
 
-    // 1. Check bypass accounts (Emergency / Break-Glass)
-    if (m_config.IsBypassAccount(m_username, m_domain)) {
+    if (!EnsureWindowsIdentity()) {
+        EnterCriticalSection(&m_csPoll);
+        std::wstring status = m_statusText;
+        LeaveCriticalSection(&m_csPoll);
+        SHStrDupW(status.c_str(), ppszOptionalStatusText);
+        *pcpsiOptionalStatusIcon = CPSI_ERROR;
+        return S_OK;
+    }
+
+    // 1. Check only the Windows identity that will actually be serialized.
+    if (m_config.IsBypassAccount(m_windowsIdentity)) {
         // Do not log the user name: this DLL runs in winlogon/LogonUI context
         LogDebug(L"Account is in bypass whitelist, skipping 2FA");
         return PackAndFinish(pcpgsr, pcpcs, ppszOptionalStatusText, pcpsiOptionalStatusIcon);
@@ -1799,7 +1817,7 @@ HRESULT LigamentCredential::ReportResult(
     CPLog(L"ReportResult: sub_dec=%lu", (unsigned long)(unsigned)ntsSubstatus);
     switch ((unsigned)ntsSubstatus) {
     case 0: break;
-    case 0xC000005E: CPLog(L"ReportResult: sub=STATUS_LOGON_TYPE_NOT_GRANTED — учётке ЗАПРЕЩЁН этот тип входа (для RDP: нет права \"Вход через удалённый рабочий стол\" / не в группе Remote Desktop Users)"); break;
+    case 0xC000005E: CPLog(L"ReportResult: sub=STATUS_NO_LOGON_SERVERS — серверы входа домена недоступны"); break;
     case 0xC0000064: CPLog(L"ReportResult: sub=STATUS_NO_SUCH_USER — нет такой учётки"); break;
     case 0xC000006A: CPLog(L"ReportResult: sub=STATUS_WRONG_PASSWORD — пароль неверен"); break;
     case 0xC0000071: CPLog(L"ReportResult: sub=STATUS_PASSWORD_EXPIRED — пароль истёк"); break;
@@ -1887,37 +1905,49 @@ static void GetMachineNames(std::wstring& netBios, std::wstring& dnsDomain) {
     if (GetComputerNameExW(ComputerNameDnsDomain, dd, &d)) dnsDomain = dd;
 }
 
-// Определяет NetBIOS-имя ПК и статус членства в Active Directory
-static void GetMachineAndDomain(std::wstring& netBios, std::wstring& joinedDomain, bool& isDomainJoined) {
+// These are local machine metadata queries, never authentication attempts.
+// A failed join query does not silently reinterpret a short name as local.
+static bool GetMachineAndDomain(std::wstring& netBios, std::wstring& joinedDomain) {
     netBios.clear();
     joinedDomain.clear();
-    isDomainJoined = false;
-
     wchar_t nb[MAX_COMPUTERNAME_LENGTH + 1] = {0};
     DWORD n = ARRAYSIZE(nb);
-    if (GetComputerNameW(nb, &n)) {
-        netBios = nb;
-    }
+    if (GetComputerNameW(nb, &n)) netBios = nb;
     if (netBios.empty()) {
         wchar_t nbEx[256] = {0};
         DWORD nEx = ARRAYSIZE(nbEx);
-        if (GetComputerNameExW(ComputerNameNetBIOS, nbEx, &nEx)) {
-            netBios = nbEx;
-        }
+        if (GetComputerNameExW(ComputerNameNetBIOS, nbEx, &nEx)) netBios = nbEx;
     }
 
     LPWSTR pDomain = nullptr;
     NETSETUP_JOIN_STATUS joinStatus = NetSetupUnknownStatus;
-    NET_API_STATUS err = NetGetJoinInformation(nullptr, &pDomain, &joinStatus);
-    if (err == NERR_Success) {
-        if (joinStatus == NetSetupDomainName && pDomain) {
-            isDomainJoined = true;
-            joinedDomain = pDomain;
-        }
-        if (pDomain) {
-            NetApiBufferFree(pDomain);
-        }
+    const NET_API_STATUS err = NetGetJoinInformation(nullptr, &pDomain, &joinStatus);
+    const bool known = err == NERR_Success &&
+        (joinStatus == NetSetupDomainName || joinStatus == NetSetupWorkgroupName ||
+            joinStatus == NetSetupUnjoined);
+    if (known && joinStatus == NetSetupDomainName && pDomain) joinedDomain = pDomain;
+    if (pDomain) NetApiBufferFree(pDomain);
+    return known && (joinStatus != NetSetupDomainName || !joinedDomain.empty());
+}
+
+bool LigamentCredential::EnsureWindowsIdentity() {
+    if (m_windowsIdentityResolved) return true;
+    std::wstring machine, joinedDomain;
+    const bool joinStateKnown = GetMachineAndDomain(machine, joinedDomain);
+    if (!ResolveWindowsLogonIdentity(m_usernameRaw, machine, joinedDomain,
+            joinStateKnown, m_windowsIdentity)) {
+        EnterCriticalSection(&m_csPoll);
+        m_statusText = L"Не удалось определить учётную запись Windows. Укажите ДОМЕН\\пользователь или .\\пользователь.";
+        LeaveCriticalSection(&m_csPoll);
+        CPLog(L"identity: unresolved explicitQualificationRequired=1 joinKnown=%d",
+            joinStateKnown ? 1 : 0);
+        return false;
     }
+    m_windowsIdentityResolved = true;
+    CPLog(L"identity: target=\"%s\" local=%d joinKnown=%d",
+        m_windowsIdentity.QualifiedName().c_str(), m_windowsIdentity.local ? 1 : 0,
+        joinStateKnown ? 1 : 0);
+    return true;
 }
 
 // При необходимости расшифровывает пароль (если он уже был зашифрован CredProtectW).
@@ -2008,46 +2038,10 @@ HRESULT LigamentCredential::KerbInteractiveLogonPack(
     // а Buffer-поля UNICODE_STRING — байтовые СМЕЩЕНИЯ от начала структуры,
     // НЕ указатели: блоб уходит в чужие процессы (Winlogon/LSASS), абсолютные
     // адреса там бессмысленны.
-    std::wstring effDomain = domain;
-    std::wstring effUser = user;
-    bool forcedLocalDomain = false;
-
-    std::wstring netBios, joinedDomain;
-    bool isDomainJoined = false;
-    GetMachineAndDomain(netBios, joinedDomain, isDomainJoined);
-
-    // 1. '.' или '\' в качестве домена — явный запрос локального входа
-    if (effDomain == L"." || effDomain == L"\\") {
-        effDomain = netBios;
-        forcedLocalDomain = true;
-    }
-
-    // 2. Если домен не указан:
-    if (effDomain.empty()) {
-        if (isDomainJoined) {
-            // Машина в домене: проверяем, существует ли пользователь в локальной базе SAM
-            LPBYTE pUserInfo = nullptr;
-            NET_API_STATUS uErr = NetUserGetInfo(nullptr, effUser.c_str(), 1, &pUserInfo);
-            if (uErr == NERR_Success) {
-                if (pUserInfo) NetApiBufferFree(pUserInfo);
-                effDomain = netBios;
-                forcedLocalDomain = true;
-            } else {
-                effDomain = joinedDomain;
-            }
-        } else {
-            // Машина не в домене (Workgroup / Standalone): все пользователи локальные в SAM.
-            // Подставляем NetBIOS-имя машины, чтобы LSA не пытался искать KDC по DNS-суффиксу от DHCP.
-            if (!netBios.empty()) {
-                effDomain = netBios;
-                forcedLocalDomain = true;
-            }
-        }
-    }
-    if (effDomain.empty()) {
-        effDomain = netBios.empty() ? L"." : netBios;
-        forcedLocalDomain = true;
-    }
+    // The target was captured before MFA and bypass checks. Never perform
+    // another local/domain lookup after the second factor has succeeded.
+    const std::wstring& effDomain = domain;
+    const std::wstring& effUser = user;
 
     std::wstring plainPassword = GetPlainPassword(password);
 
@@ -2116,8 +2110,8 @@ HRESULT LigamentCredential::KerbInteractiveLogonPack(
     pcpcs->cbSerialization = totalSize;
     pcpcs->rgbSerialization = buffer;
 
-    CPLog(L"pack(kiul): domain=\"%s\"(forced=%d, adJoined=%d) user=\"%s\" passLen=%u authPkg=%lu pkgResolved=%d msgType=%lu totalSize=%lu",
-        effDomain.c_str(), forcedLocalDomain ? 1 : 0, isDomainJoined ? 1 : 0, effUser.c_str(), (unsigned)plainPassword.length(),
+    CPLog(L"pack(kiul): domain=\"%s\" local=%d user=\"%s\" passLen=%u authPkg=%lu pkgResolved=%d msgType=%lu totalSize=%lu",
+        effDomain.c_str(), m_windowsIdentity.local ? 1 : 0, effUser.c_str(), (unsigned)plainPassword.length(),
         authPkg, g_authPkgValid ? 1 : 0,
         (unsigned long)pLogon->MessageType, (unsigned long)totalSize);
     if (!plainPassword.empty()) {
@@ -2138,11 +2132,9 @@ HRESULT LigamentCredential::KerbInteractiveLogonPack(
 // (32-бит-совместимый блоб для WOW64-вызывающего).
 HRESULT LigamentCredential::CredUiPackAuthentication(CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs) {
     if (!pcpcs) return E_POINTER;
-    // Креды — ровно то, что ввёл пользователь: UPN user@dom.com остаётся
-    // UPN (down-level «DNS-домен\user» резолвится нестабильно); собранное
-    // Domain\User — только если сырого ввода нет.
-    std::wstring user = !m_usernameRaw.empty() ? m_usernameRaw
-        : (m_domain.empty() ? m_username : m_domain + L"\\" + m_username);
+    // Preserve an explicit UPN, and give a short input the same qualified
+    // target already used by the MFA job snapshot and the bypass policy.
+    std::wstring user = m_windowsIdentity.QualifiedName();
     DWORD dwPackFlags = (m_providerFlags & CREDUIWIN_PACK_32_WOW) ? CRED_PACK_WOW_BUFFER : 0;
 
     // Шаг 1: размер. Успех с NULL-буфером невозможен по контракту API —
@@ -2205,7 +2197,7 @@ HRESULT LigamentCredential::PackAndFinish(
     // общая и живёт в GetSerialization.
     HRESULT hr = (m_cpus == CPUS_CREDUI)
         ? CredUiPackAuthentication(pcpcs)
-        : KerbInteractiveLogonPack(m_domain, m_username, m_password, pcpcs);
+        : KerbInteractiveLogonPack(m_windowsIdentity.domain, m_windowsIdentity.user, m_password, pcpcs);
     if (SUCCEEDED(hr)) {
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
         return S_OK;

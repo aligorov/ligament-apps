@@ -31,6 +31,7 @@
 #include <sstream>
 
 #include "guid.h"
+#include "windows_logon_identity.h"
 #include "../service/log_utils.h"
 
 #pragma comment(lib, "winhttp.lib")
@@ -233,40 +234,13 @@ struct Config {
         return cfg;
     }
 
-    bool IsBypassAccount(const std::wstring& username, const std::wstring& domain = L"") const {
-        if (username.empty() || bypassAccounts.empty()) return false;
-
-        // Clean user: extract pure username (without domain/UPN/slashes)
-        std::wstring rawUser = username;
-        bool hadDomain = false;
-        size_t slash = rawUser.find_last_of(L"\\/");
-        if (slash != std::wstring::npos && slash + 1 < rawUser.length()) {
-            rawUser = rawUser.substr(slash + 1);
-            hadDomain = true;
-        }
-        size_t at = rawUser.find(L'@');
-        if (at != std::wstring::npos) {
-            rawUser = rawUser.substr(0, at);
-            hadDomain = true;
-        }
-
-        // Короткое имя из списка матчится ТОЛЬКО когда пользователь ввёл
-        // имя без домена. Раньше «administrator» из BypassAccounts отключал
-        // 2FA для ЛЮБОГО «какой-то-домен\administrator»; теперь доменное
-        // имя требует домен и в записи списка (DOMAIN\user / user@domain).
-        for (const auto& acc : bypassAccounts) {
-            if (_wcsicmp(acc.c_str(), username.c_str()) == 0) return true;
-            if (!hadDomain && _wcsicmp(acc.c_str(), rawUser.c_str()) == 0) return true;
-
-            if (!domain.empty()) {
-                std::wstring fullNetbios = domain + L"\\" + rawUser;
-                std::wstring fullUpn = rawUser + L"@" + domain;
-                if (_wcsicmp(acc.c_str(), fullNetbios.c_str()) == 0) return true;
-                if (_wcsicmp(acc.c_str(), fullUpn.c_str()) == 0) return true;
-            }
+    bool IsBypassAccount(const WindowsLogonIdentity& identity) const {
+        for (const auto& account : bypassAccounts) {
+            if (WindowsBypassAccountMatches(identity, account)) return true;
         }
         return false;
     }
+
 };
 
 // Файловое приложение к cp.log (тот же формат, что CPLog в LigamentCredential).

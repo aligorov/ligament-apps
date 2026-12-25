@@ -42,6 +42,7 @@ set(HEADERS
     credential_interfaces.h
     credential_image.h
     credential_logo_png.h
+    windows_logon_identity.h
 )
 
 add_library(LigamentCredentialProvider SHARED ${SOURCES} ${HEADERS})

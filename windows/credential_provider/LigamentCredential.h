@@ -97,6 +97,9 @@ private:
     AUTH_FACTOR_MODE m_currentMode = MODE_PUSH;
     std::wstring m_username;
     std::wstring m_domain;
+    WindowsLogonIdentity m_windowsIdentity;
+    bool m_windowsIdentityResolved = false;
+    bool EnsureWindowsIdentity();
     std::wstring m_usernameRaw; // сырой ввод (user@домен как есть) — для CredPackAuthenticationBufferW в CREDUI
     std::wstring m_password;
     std::wstring m_otpCode;
@@ -148,7 +151,8 @@ private:
 
     WorkerJob m_job = JobNone;
     std::wstring m_jobUser;
-    std::wstring m_jobDomain;       // для WriteSsoTicketFile (SID по ДОМЕН\user)
+    std::wstring m_jobDomain;       // Effective Windows domain for SSO.
+    std::wstring m_jobWindowsUser;  // UPN stays intact, unlike the Core login.
     std::wstring m_jobPass;         // копия для воркера; затирается сразу после получения
     std::wstring m_jobOtp;
     bool m_beginApplied = false;    // LogonUI уже применил результат фазы 1 к UI
