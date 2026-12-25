@@ -64,14 +64,21 @@ class _DirectoryProvider extends PathProviderPlatform {
 // Retain the real logger and its sanitization without fsync latency or real
 // file futures escaping the widget's fake-async zone. Keep downloads in memory.
 final class _LogFiles extends IOOverrides {
-  _LogFiles(String path) : root = normalized(path) {
-    files.directory('$root/logs').createSync(recursive: true);
+  _LogFiles(String path, {FileSystemStyle? style})
+      : files = MemoryFileSystem(
+          style: style ??
+              (Platform.isWindows
+                  ? FileSystemStyle.windows
+                  : FileSystemStyle.posix),
+        ) {
+    root = files.path.normalize(path);
+    files.directory(files.path.join(root, 'logs')).createSync(recursive: true);
   }
-  final String root;
-  final files = MemoryFileSystem();
+  late final String root;
+  final MemoryFileSystem files;
 
   bool enabled = false;
-  String get logPath => '$root/logs/app-debug.log';
+  String get logPath => files.path.join(root, 'logs', 'app-debug.log');
 
   Future<Object?> diagnostics(MethodCall call) async {
     final path = logPath;
@@ -102,20 +109,15 @@ final class _LogFiles extends IOOverrides {
     throw StateError('Unexpected diagnostics method ${call.method}');
   }
 
-  static String normalized(String path) {
-    final local = path.replaceAll(r'\', '/');
-    return RegExp(r'^[A-Za-z]:/').hasMatch(local) ? '/$local' : local;
-  }
-
   @override
   Directory createDirectory(String path) {
     if (path == Platform.environment['HOME'] ||
         path == Platform.environment['USERPROFILE'] ||
         path == '/') {
-      return files.directory('$root/transfer');
+      return files.directory(files.path.join(root, 'transfer'));
     }
-    final local = normalized(path);
-    if (local == root || local.startsWith('$root/')) {
+    final local = files.path.normalize(path);
+    if (local == root || files.path.isWithin(root, local)) {
       return files.directory(local);
     }
     return super.createDirectory(path);
@@ -123,8 +125,8 @@ final class _LogFiles extends IOOverrides {
 
   @override
   File createFile(String path) {
-    final local = normalized(path);
-    return local.startsWith('$root/')
+    final local = files.path.normalize(path);
+    return files.path.isWithin(root, local)
         ? files.file(local)
         : super.createFile(path);
   }
@@ -683,22 +685,46 @@ void main() {
   lifecycleTest(
       'Link UI memory paths preserve Windows drive and mixed separators',
       (tester) async {
-    final disk = _LogFiles(r'C:\Users\tester\AppData\Local\Temp\link');
+    final disk = _LogFiles(r'C:\Users\tester\AppData\Local\Temp\link',
+        style: FileSystemStyle.windows);
     final folder =
         disk.createDirectory(r'C:\Users\tester\AppData\Local\Temp\link\logs');
     expect(folder.existsSync(), isTrue);
     final file = disk.createFile(
         r'C:\Users\tester\AppData\Local\Temp\link/logs\app-debug.log');
     file.writeAsStringSync('event=test.safe');
-    expect(
-        disk.files.file('${disk.root}/logs/app-debug.log').readAsStringSync(),
-        'event=test.safe');
+    expect(disk.files.file(disk.logPath).readAsStringSync(), 'event=test.safe');
+  });
+
+  lifecycleTest(
+      'Link UI memory download rename uses the selected native filesystem',
+      (tester) async {
+    for (final style in [FileSystemStyle.posix, FileSystemStyle.windows]) {
+      final windows = style == FileSystemStyle.windows;
+      final disk = _LogFiles(windows ? r'C:\scratch\link' : '/scratch/link',
+          style: style);
+      final folder = disk.files
+          .directory(disk.files.path.join(disk.root, 'transfer'))
+        ..createSync();
+      final part = disk.createFile('${folder.path}/remote.txt.part')
+        ..writeAsBytesSync([0, 1, 2, 3]);
+      final destination =
+          windows ? '${folder.path}\\remote.txt' : '${folder.path}/remote.txt';
+      await part.rename(destination);
+      final completed = disk.createFile('${folder.path}/remote.txt');
+      expect(completed.existsSync(), isTrue);
+      expect(completed.readAsBytesSync(), [0, 1, 2, 3]);
+      expect(folder.listSync().where((file) => file.path.endsWith('.part')),
+          isEmpty);
+      expect(folder.listSync(), hasLength(1));
+    }
   });
 
   lifecycleTest(
       'Link UI native diagnostics retains sanitized lifecycle entries',
       (tester) async {
-    final disk = _LogFiles(r'C:\Users\tester\AppData\Local\Temp\link');
+    final disk = _LogFiles(r'C:\Users\tester\AppData\Local\Temp\link',
+        style: FileSystemStyle.windows);
     const channel = MethodChannel('test/link_native_diagnostics');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -1612,8 +1638,8 @@ void main() {
 
   Directory scratch() {
     final fs = (IOOverrides.current! as _LogFiles).files;
-    final root =
-        fs.directory('${(IOOverrides.current! as _LogFiles).root}/transfer');
+    final root = fs.directory(
+        fs.path.join((IOOverrides.current! as _LogFiles).root, 'transfer'));
     if (root.existsSync()) root.deleteSync(recursive: true);
     return root..createSync(recursive: true);
   }
