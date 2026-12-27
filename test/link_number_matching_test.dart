@@ -46,6 +46,7 @@ void main() {
         peer: peer,
         send: (frame) async => sent.add(frame));
     await session.start(
+      consentGranted: true,
         offerSdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96', iceServers: []);
     expect((sent.single['payload'] as Map)['reason'],
         'host_accessibility_permission_required');
@@ -102,6 +103,16 @@ void main() {
       await session.close();
     });
   }
+
+  test('no remote access flag can replace local consent', () async {
+    final peer = _Peer();
+    final session = LinkHostSession(
+        sessionId: _id, accessMode: 'view', peer: peer, send: (_) async {});
+    await session.start(
+        offerSdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96', iceServers: []);
+    expect(peer.starts, 0);
+    expect(session.isClosed, isTrue);
+  });
 
   test('missing code and consent never start media', () async {
     for (final consent in [true, false]) {

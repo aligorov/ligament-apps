@@ -27,6 +27,7 @@ class ChatService extends ChangeNotifier {
   final Map<String, UserPresence> _presences = {};
   bool _isLoadingChats = false;
   final Set<String> _loadingMessages = {};
+  int _accountGeneration = 0;
   bool _playSounds = true;
   bool _showNotifications = true;
 
@@ -50,7 +51,9 @@ class ChatService extends ChangeNotifier {
 
   Future<void> loadPresences(ApiClient client) async {
     try {
+      final session = _accountGeneration;
       final list = await client.getChatPresences();
+      if (session != _accountGeneration) return;
       for (final raw in list) {
         final p = UserPresence.fromJson(raw);
         _presences[p.userId] = p;
@@ -70,7 +73,9 @@ class ChatService extends ChangeNotifier {
           'status_text': statusText,
         },
       });
+      final session = _accountGeneration;
       final res = await client.setChatPresence(status: status, statusText: statusText);
+      if (session != _accountGeneration) return;
       final p = UserPresence.fromJson(res);
       _presences[p.userId] = p;
       notifyListeners();
@@ -93,6 +98,7 @@ class ChatService extends ChangeNotifier {
   String? _currentUsername;
   bool _isForeground = true;
   int _lastReceivedMessageId = 0;
+  Timer? _secretExpiry;
 
   final Map<String, int> _peerReadPointer = {}; // "$chatId:$topicId" -> last_read_id собеседника
   final Map<String, String> _typingUsers = {}; // "$chatId:$topicId" -> senderId
@@ -132,7 +138,10 @@ class ChatService extends ChangeNotifier {
   }
 
   void setCurrentUser(String username) {
-    _currentUsername = username.trim();
+    final next = username.trim();
+    final changed = _currentUsername != null && _currentUsername != next;
+    _currentUsername = next;
+    if (changed) _resetConnection(keepUser: true);
   }
 
   void joinChatRoom(String chatId) {
@@ -145,11 +154,46 @@ class ChatService extends ChangeNotifier {
     sendWs({'type': 'room.leave', 'chat_id': chatId});
   }
 
+  // Only the open topic can retain an already delivered one-time message.
+  // Expiry is absolute, so receiving another page never renews it.
+  bool _expireSecrets(String key, {String? reader, int through = 0}) {
+    final active = key == '$_activeChatId:$_activeTopicId';
+    if (active) {
+      _secretExpiry?.cancel();
+      _secretExpiry = null;
+    }
+    final messages = _messages[key];
+    if (messages == null || !messages.any((m) => m.kind == 'secret')) return false;
+    final now = DateTime.now();
+    DateTime? next;
+    final kept = messages.where((m) {
+      if (m.kind != 'secret') return true;
+      final ttl = m.secretTtlSeconds ?? 0;
+      if (!active || !_isForeground || m.secretReadAt != null || ttl <= 0 ||
+          ttl > 0x7fffffff || (reader != null && m.id <= through && reader != m.senderId)) {
+        return false;
+      }
+      final deadline = m.createdAt.add(Duration(seconds: ttl));
+      if (!deadline.isAfter(now)) return false;
+      if (next == null || deadline.isBefore(next!)) next = deadline;
+      return true;
+    }).toList();
+    if (next != null) {
+      _secretExpiry = Timer(next!.difference(now), () {
+        if (_expireSecrets(key)) notifyListeners();
+      });
+    }
+    if (kept.length == messages.length) return false;
+    _messages[key] = kept;
+    return true;
+  }
+
   void setForegroundState(bool isForeground) {
     if (_isForeground == isForeground) return;
     _isForeground = isForeground;
     final activeId = _activeChatId;
     if (activeId == null) return;
+    if (_expireSecrets('$activeId:$_activeTopicId')) notifyListeners();
     if (isForeground) {
       joinChatRoom(activeId);
     } else {
@@ -162,8 +206,14 @@ class ChatService extends ChangeNotifier {
     if (prevChatId != null && prevChatId != chatId) {
       leaveChatRoom(prevChatId);
     }
+    final previousTopic = _activeTopicId;
     _activeChatId = chatId;
     _activeTopicId = topicId ?? 0;
+    if (prevChatId != null && (prevChatId != chatId || previousTopic != _activeTopicId)) {
+      _secretExpiry?.cancel();
+      _secretExpiry = null;
+      _expireSecrets('$prevChatId:$previousTopic');
+    }
     if (chatId != null) {
       _updateLocalUnread(chatId, _activeTopicId);
       if (_isForeground) {
@@ -219,17 +269,21 @@ class ChatService extends ChangeNotifier {
   }
 
   Future<void> loadChats(ApiClient client) async {
+    final session = _accountGeneration;
     _isLoadingChats = true;
     notifyListeners();
     try {
       final list = await client.getChats();
+      if (session != _accountGeneration) return;
       _chats = list.map(ChatItem.fromJson).toList();
       DebugLogService.instance.record('chat.chats.loaded', fields: {'count': _chats.length});
     } catch (e) {
       DebugLogService.instance.record('chat.chats.failed', error: e);
     } finally {
-      _isLoadingChats = false;
-      notifyListeners();
+      if (session == _accountGeneration) {
+        _isLoadingChats = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -249,7 +303,9 @@ class ChatService extends ChangeNotifier {
     bool throwOnError = false,
   }) async {
     try {
+      final session = _accountGeneration;
       final list = await client.getChatTopics(chatId);
+      if (session != _accountGeneration) return [];
       final topics = list.map(TopicItem.fromJson).toList();
       _topics[chatId] = topics;
       _sortTopics(chatId);
@@ -264,7 +320,9 @@ class ChatService extends ChangeNotifier {
 
   Future<List<ChatContact>> loadContacts(ApiClient client) async {
     try {
+      final session = _accountGeneration;
       final list = await client.getChatContacts();
+      if (session != _accountGeneration) return [];
       _contacts = list.map(ChatContact.fromJson).toList();
       notifyListeners();
       return _contacts;
@@ -275,13 +333,14 @@ class ChatService extends ChangeNotifier {
   }
 
   Future<ChatItem> createDirectChat(ApiClient client, String targetUser, {String targetName = ''}) async {
+    final session = _accountGeneration;
     final res = await client.createChat(
       kind: 'direct',
       targetUser: targetUser,
       targetName: targetName.isNotEmpty ? targetName : null,
     );
     final item = ChatItem.fromJson(res);
-    await loadChats(client);
+    if (session == _accountGeneration) await loadChats(client);
     return item;
   }
 
@@ -291,6 +350,7 @@ class ChatService extends ChangeNotifier {
     String description = '',
     bool isForum = false,
   }) async {
+    final session = _accountGeneration;
     final res = await client.createChat(
       kind: isForum ? 'forum' : 'group',
       title: title,
@@ -298,7 +358,7 @@ class ChatService extends ChangeNotifier {
       isForum: isForum,
     );
     final item = ChatItem.fromJson(res);
-    await loadChats(client);
+    if (session == _accountGeneration) await loadChats(client);
     return item;
   }
 
@@ -318,6 +378,7 @@ class ChatService extends ChangeNotifier {
       beforeId = current.last.id;
     }
 
+    final session = _accountGeneration;
     _loadingMessages.add(key);
     try {
       final list = await client.getChatMessages(
@@ -326,6 +387,7 @@ class ChatService extends ChangeNotifier {
         beforeId: beforeId,
         limit: 40,
       );
+      if (session != _accountGeneration) return;
       final fetched = list.map(ChatMessage.fromJson).toList();
       for (final m in fetched) {
         _trackLastMessageId(m.id);
@@ -338,9 +400,10 @@ class ChatService extends ChangeNotifier {
       if (loadMore) {
         // Добавляем старые сообщения в конец массива:
         // В reverse: true списке это не сдвигает текущую позицию скролла!
-        final existingIds = current.map((m) => m.id).where((id) => id > 0).toSet();
+        final retained = _messages[key] ?? const [];
+        final existingIds = retained.map((m) => m.id).where((id) => id > 0).toSet();
         final filteredBatch = reversedBatch.where((m) => !existingIds.contains(m.id)).toList();
-        _messages[key] = [...current, ...filteredBatch];
+        _messages[key] = [...retained, ...filteredBatch];
       } else {
         final seen = <int>{};
         final deduped = <ChatMessage>[];
@@ -351,8 +414,11 @@ class ChatService extends ChangeNotifier {
         _messages[key] = deduped;
       }
 
-      if (fetched.isNotEmpty) {
-        // Сдвигаем read pointer на самое свежее сообщение
+      _expireSecrets(key);
+      // A receipt ends access to a secret. Recheck visibility
+      // after the request, in case the user switched topics or left the app.
+      if (fetched.isNotEmpty && !loadMore && _isForeground &&
+          chatId == _activeChatId && topicId == _activeTopicId) {
         final latest = fetched.last;
         unawaited(markRead(client, chatId, topicId, latest.id));
       }
@@ -360,7 +426,7 @@ class ChatService extends ChangeNotifier {
     } catch (e) {
       DebugLogService.instance.record('chat.messages.failed', error: e, fields: {'key': key});
     } finally {
-      _loadingMessages.remove(key);
+      if (session == _accountGeneration) _loadingMessages.remove(key);
     }
   }
 
@@ -381,6 +447,7 @@ class ChatService extends ChangeNotifier {
         ? clientMsgId
         : 'cmsg_${DateTime.now().microsecondsSinceEpoch}';
     try {
+      final session = _accountGeneration;
       final res = await client.sendChatMessage(
         chatId,
         topicId: topicId,
@@ -393,6 +460,7 @@ class ChatService extends ChangeNotifier {
         attachments: attachments,
         clientMsgId: cMsgId,
       );
+      if (session != _accountGeneration) return;
       final sent = ChatMessage.fromJson(res);
       _trackLastMessageId(sent.id);
       final key = '$chatId:$topicId';
@@ -407,6 +475,7 @@ class ChatService extends ChangeNotifier {
       }
       // Новое сообщение вставляется на позицию 0 (самый низ экрана в reverse: true)
       _messages[key] = [sent, ...current];
+      if (sent.kind == 'secret') _expireSecrets(key);
       notifyListeners();
     } catch (e) {
       DebugLogService.instance.record('chat.send.failed', error: e);
@@ -423,7 +492,9 @@ class ChatService extends ChangeNotifier {
     bool forEveryone = false,
   }) async {
     try {
+      final session = _accountGeneration;
       await client.deleteChatMessage(chatId, messageId, forEveryone: forEveryone);
+      if (session != _accountGeneration) return;
       final key = '$chatId:$topicId';
       final current = _messages[key];
       if (current != null) {
@@ -445,7 +516,9 @@ class ChatService extends ChangeNotifier {
     required String body,
   }) async {
     try {
+      final session = _accountGeneration;
       final res = await client.editChatMessage(chatId, messageId, body: body);
+      if (session != _accountGeneration) return;
       final updated = ChatMessage.fromJson(res);
       final key = '$chatId:$topicId';
       final current = _messages[key];
@@ -469,6 +542,7 @@ class ChatService extends ChangeNotifier {
   }) async {
     final cMsgId = clientMsgId ?? 'fwd_${DateTime.now().microsecondsSinceEpoch}';
     try {
+      final session = _accountGeneration;
       final res = await client.sendChatMessage(
         targetChatId,
         topicId: targetTopicId,
@@ -477,6 +551,7 @@ class ChatService extends ChangeNotifier {
         forwardMessageId: originalMessage.id,
         clientMsgId: cMsgId,
       );
+      if (session != _accountGeneration) return;
       final sent = ChatMessage.fromJson(res);
       _trackLastMessageId(sent.id);
       final key = '$targetChatId:$targetTopicId';
@@ -489,6 +564,7 @@ class ChatService extends ChangeNotifier {
         return;
       }
       _messages[key] = [sent, ...current];
+      if (sent.kind == 'secret') _expireSecrets(key);
       notifyListeners();
     } catch (e) {
       DebugLogService.instance.record('chat.forward.failed', error: e);
@@ -504,7 +580,9 @@ class ChatService extends ChangeNotifier {
     required List<int> bytes,
   }) async {
     try {
+      final session = _accountGeneration;
       final att = await client.uploadChatAttachment(chatId, bytes, fileName);
+      if (session != _accountGeneration) return '';
       final attId = att['id'] as String? ?? '';
       final lowerName = fileName.toLowerCase();
       final isImage = lowerName.endsWith('.png') ||
@@ -555,8 +633,10 @@ class ChatService extends ChangeNotifier {
     String iconEmoji = '💬',
   }) async {
     try {
+      final session = _accountGeneration;
       final res = await client.createChatTopic(chatId, title: title, iconEmoji: iconEmoji);
       final newTopic = TopicItem.fromJson(res);
+      if (session != _accountGeneration) return newTopic;
       final current = _topics[chatId] ?? const [];
       _topics[chatId] = [...current, newTopic];
       _sortTopics(chatId);
@@ -579,6 +659,7 @@ class ChatService extends ChangeNotifier {
     bool? isClosed,
   }) async {
     try {
+      final session = _accountGeneration;
       final res = await client.updateChatTopic(
         chatId,
         topicId,
@@ -588,6 +669,7 @@ class ChatService extends ChangeNotifier {
         isClosed: isClosed,
       );
       final updated = TopicItem.fromJson(res);
+      if (session != _accountGeneration) return updated;
       final current = _topics[chatId];
       if (current != null) {
         _topics[chatId] = current.map((t) => t.id == updated.id ? updated : t).toList();
@@ -608,7 +690,9 @@ class ChatService extends ChangeNotifier {
     int topicId,
   ) async {
     try {
+      final session = _accountGeneration;
       await client.deleteChatTopic(chatId, topicId);
+      if (session != _accountGeneration) return;
       final current = _topics[chatId];
       if (current != null) {
         _topics[chatId] = current.where((t) => t.id != topicId).toList();
@@ -628,7 +712,9 @@ class ChatService extends ChangeNotifier {
 
   Future<void> markRead(ApiClient client, String chatId, int topicId, int lastReadId) async {
     try {
+      final session = _accountGeneration;
       await client.markChatRead(chatId, topicId, lastReadId);
+      if (session != _accountGeneration) return;
       // Уменьшаем счетчик в UI локально
       _updateLocalUnread(chatId, topicId);
       notifyListeners();
@@ -715,7 +801,9 @@ class ChatService extends ChangeNotifier {
 
   Future<void> deleteChat(ApiClient client, String chatId) async {
     try {
+      final session = _accountGeneration;
       await client.deleteChat(chatId);
+      if (session != _accountGeneration) return;
       _chats = _chats.where((c) => c.id != chatId).toList();
       _messages.removeWhere((k, _) => k.startsWith('$chatId:'));
       notifyListeners();
@@ -737,6 +825,7 @@ class ChatService extends ChangeNotifier {
   Timer? _reconnectTimer;
   final ReconnectBackoff _reconnectBackoff = ReconnectBackoff();
   ApiClient? _lastClient;
+  (String, String?)? _boundCredentials;
   final List<String> _pendingOutgoingWs = [];
 
   bool get isWsConnected => _isWsConnected;
@@ -753,38 +842,33 @@ class ChatService extends ChangeNotifier {
             client().sendCallRecordOffer(intervalId, sdp: sdp);
   }
 
-  void connectWebSocket(ApiClient client, {bool force = false}) {
+  void _bindClient(ApiClient client) {
+    // ApiClient is mutable. Comparing client references misses in-place
+    // changes of server or token, including while a socket is connecting.
+    final credentials = (client.baseUrl, client.token);
+    if (_boundCredentials != null && _boundCredentials != credentials) {
+      _resetConnection(keepUser: true);
+    }
+    _boundCredentials = credentials;
     _lastClient = client;
     _bindCallCallbacks();
+  }
 
-    if (!force &&
-        (_isWsConnected || _isWsConnecting) &&
-        _lastClient?.token == client.token &&
-        _lastClient?.baseUrl == client.baseUrl) {
-      return;
-    }
+  void connectWebSocket(ApiClient client, {bool force = false}) {
+    _bindClient(client);
+    if (!force && (_isWsConnected || _isWsConnecting)) return;
     _reconnectBackoff.reset();
-
     unawaited(loadPresences(client));
     _connectWsInternal();
   }
 
   void ensureConnected([ApiClient? client, bool respectBackoff = false]) {
-    final credentialsChanged = client != null &&
-        (_lastClient?.token != client.token || _lastClient?.baseUrl != client.baseUrl);
-    if (client != null) {
-      _lastClient = client;
-    }
-    _bindCallCallbacks();
-    if (credentialsChanged) {
-      _reconnectBackoff.reset();
-    }
-    if (!_isWsConnected && !_isWsConnecting && _lastClient != null) {
-      if (respectBackoff && !credentialsChanged && _reconnectTimer != null) {
-        return;
-      }
-      _connectWsInternal();
-    }
+    final current = client ?? _lastClient;
+    if (current == null) return;
+    _bindClient(current);
+    if (_isWsConnected || _isWsConnecting) return;
+    if (respectBackoff && _reconnectTimer != null) return;
+    _connectWsInternal();
   }
 
   void _markWsDisconnected() {
@@ -805,7 +889,7 @@ class ChatService extends ChangeNotifier {
         .replaceFirst('https://', 'wss://');
     final token = client.token ?? '';
     final lastIdParam = _lastReceivedMessageId > 0 ? '&last_message_id=$_lastReceivedMessageId' : '';
-    final urlStr = '$wsBase/apps/chat/api/v1/ws?token=${Uri.encodeComponent(token)}&ws_client=$_wsClientId$lastIdParam';
+    final urlStr = '$wsBase/apps/chat/api/v1/ws?ws_client=$_wsClientId$lastIdParam';
 
     try {
       final uri = Uri.parse(urlStr);
@@ -850,6 +934,7 @@ class ChatService extends ChangeNotifier {
 
       ch.stream.listen(
         (data) {
+          if (!identical(_wsChannel, ch)) return;
           try {
             final str = data is List<int> ? utf8.decode(data) : data.toString();
             final lines = str.split('\n');
@@ -888,12 +973,12 @@ class ChatService extends ChangeNotifier {
 
   void _scheduleReconnect() {
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(_reconnectBackoff.nextDelay(), () {
-      _connectWsInternal();
-    });
+    _reconnectTimer = Timer(_reconnectBackoff.nextDelay(), () => ensureConnected());
   }
 
-  void disconnectWebSocket() {
+  void disconnectWebSocket() => _resetConnection(keepUser: false);
+
+  void _resetConnection({required bool keepUser}) {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _reconnectBackoff.reset();
@@ -901,12 +986,26 @@ class ChatService extends ChangeNotifier {
     _wsChannel = null;
     unawaited(ch?.sink.close());
     _lastClient = null;
+    _boundCredentials = null;
+    _accountGeneration++;
+    _isLoadingChats = false;
+    _secretExpiry?.cancel();
+    _secretExpiry = null;
+    _loadingMessages.clear();
+    _messages.clear();
+    _chats = const [];
+    _topics.clear();
+    _contacts = const [];
+    _presences.clear();
     _isWsConnecting = false;
-    _markWsDisconnected();
+    // A name change without a Chat socket must not tear down other signaling.
+    if (!keepUser || ch != null || _isWsConnected) _markWsDisconnected();
     _activeChatId = null;
     _activeTopicId = 0;
-    _currentUsername = null;
-    _isForeground = true;
+    if (!keepUser) {
+      _currentUsername = null;
+      _isForeground = true;
+    }
     _lastReceivedMessageId = 0;
     _pendingOutgoingWs.clear();
     _peerReadPointer.clear();
@@ -984,6 +1083,20 @@ class ChatService extends ChangeNotifier {
         _presences[p.userId] = p;
         notifyListeners();
       }
+    } else if (type == 'chat.notify') {
+      // A one-time message is fetched only for the open conversation. Its
+      // body and attachments must never appear in a system notification.
+      final client = _lastClient;
+      final payload = event['payload'] as Map<String, dynamic>?;
+      final chatId = event['chat_id'] as String? ?? '';
+      final topicId = (event['topic_id'] as num?)?.toInt() ?? 0;
+      if (client == null || chatId.isEmpty || payload?['kind'] != 'secret') return;
+      _trackLastMessageId((payload?['message_id'] as num?)?.toInt() ?? 0);
+      if (_isForeground && chatId == _activeChatId && topicId == _activeTopicId) {
+        unawaited(loadMessages(client, chatId, topicId: topicId));
+      } else {
+        unawaited(loadChats(client));
+      }
     } else if (type == 'chat.message') {
       final payload = event['payload'] as Map<String, dynamic>?;
       final rawMsg = payload?['message'] as Map<String, dynamic>?;
@@ -1004,11 +1117,13 @@ class ChatService extends ChangeNotifier {
           return;
         }
         _messages[key] = [msg, ...current];
+        if (msg.kind == 'secret') _expireSecrets(key);
 
         final isMe = _currentUsername != null &&
             _currentUsername!.isNotEmpty &&
             msg.senderId.toLowerCase() == _currentUsername!.toLowerCase();
-        final isViewingThisChat = _activeChatId == msg.chatId && _isForeground;
+        final isViewingThisChat = _activeChatId == msg.chatId &&
+            _activeTopicId == msg.topicId && _isForeground;
 
         if (!isViewingThisChat) {
           final hasChat = _chats.any((c) => c.id == msg.chatId);
@@ -1037,7 +1152,9 @@ class ChatService extends ChangeNotifier {
 
           if (!isMe && _showNotifications) {
             final sender = msg.senderName.isNotEmpty ? msg.senderName : msg.senderId;
-            final body = msg.body.isNotEmpty ? msg.body : 'Новое сообщение';
+            final body = msg.kind == 'secret'
+                ? 'Секретное сообщение'
+                : msg.body.isNotEmpty ? msg.body : 'Новое сообщение';
             unawaited(
               AlertService.instance.triggerChatUnreadNotification(
                 title: sender.isNotEmpty ? sender : 'Ligament Chat',
@@ -1188,8 +1305,11 @@ class ChatService extends ChangeNotifier {
           notifyListeners();
         } else {
           final key = '$chatId:$topicId';
+          final removed = _expireSecrets(key, reader: userId, through: lastReadId);
           if (lastReadId > (_peerReadPointer[key] ?? 0)) {
             _peerReadPointer[key] = lastReadId;
+            notifyListeners();
+          } else if (removed) {
             notifyListeners();
           }
         }
@@ -1237,17 +1357,5 @@ class ChatService extends ChangeNotifier {
   @visibleForTesting
   void resetForTest() {
     disconnectWebSocket();
-    _chats = const [];
-    _messages.clear();
-    _topics.clear();
-    _lastReceivedMessageId = 0;
-    _peerReadPointer.clear();
-    _typingUsers.clear();
-    for (final timer in _typingTimers.values) {
-      timer.cancel();
-    }
-    _typingTimers.clear();
-    _lastTypingSentAt.clear();
-    notifyListeners();
   }
 }

@@ -275,6 +275,27 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('unattended offers wait for one local decision per session', (tester) async {
+    _NativeWindow().install();
+    final state = LinkHostWorkerState()
+      ..showSession(_id, 'control', 'Operator', type: 'unattended');
+    expect(state.phase, LinkHostWorkerPhase.awaitingConsent);
+    final decision = state.awaitConsent();
+    await _mount(tester, state);
+    expect(find.byType(TextField), findsNothing);
+    await tester.ensureVisible(find.text('Разрешить доступ'));
+    await tester.tap(find.text('Разрешить доступ'));
+    expect(await decision, isTrue);
+    state.showSession(_id, 'control', 'Operator', type: 'unattended');
+    final second = state.awaitConsent();
+    state.denyConsent();
+    expect(await second, isFalse);
+    state.showSession(_id, 'control', 'Operator', type: 'unattended');
+    state.markConsentUiUnavailable();
+    expect(await state.awaitConsent(), isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('tray disconnect ends an active session',(tester)async{
     _NativeWindow().install();
     final state=LinkHostWorkerState()

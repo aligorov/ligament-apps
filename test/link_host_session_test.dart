@@ -250,7 +250,7 @@ void main() {
       peer: peer,
       send: (frame) async => sent.add(frame),
     );
-    final starting = session.start(offerSdp: _viewOffer, iceServers: const []);
+    final starting = session.start(consentGranted: true, offerSdp: _viewOffer, iceServers: const []);
 
     await session.receive({
       'type': 'signal',
@@ -279,7 +279,7 @@ void main() {
       peer: peer,
       send: (frame) async => sent.add(frame),
     );
-    await session.start(offerSdp: _viewOffer, iceServers: const []);
+    await session.start(consentGranted: true, offerSdp: _viewOffer, iceServers: const []);
     await session.receive({
       'type': 'signal',
       'session_id': '20000000-0000-4000-8000-000000000002',
@@ -305,6 +305,7 @@ void main() {
     );
 
     await session.start(
+      consentGranted: true,
       offerSdp: 'x' * (LinkHostSession.maxOfferSdpBytes + 1),
       iceServers: const [],
     );
@@ -346,7 +347,7 @@ void main() {
       peer: peer,
       send: (frame) async => sent.add(frame),
     );
-    await rejecting.start(offerSdp: _viewOffer, iceServers: const []);
+    await rejecting.start(consentGranted: true, offerSdp: _viewOffer, iceServers: const []);
     expect(peer.candidateCallback, isNull);
     expect((sent.single['payload'] as Map)['reason'], 'invalid_offer_media');
   });
@@ -361,7 +362,7 @@ void main() {
       peer: peer,
       send: (frame) async => sent.add(frame),
     );
-    await session.start(offerSdp: _controlOffer, iceServers: const []);
+    await session.start(consentGranted: true, offerSdp: _controlOffer, iceServers: const []);
     expect(sent, hasLength(1));
 
     await session.receive({
@@ -390,7 +391,7 @@ void main() {
       send: (_) async {},
     );
     addTearDown(session.close);
-    await session.start(offerSdp: _viewOffer, iceServers: const []);
+    await session.start(consentGranted: true, offerSdp: _viewOffer, iceServers: const []);
     final fresh = <Map<String, dynamic>>[
       {
         'urls': ['turns:relay.example.test:443?transport=tcp'],

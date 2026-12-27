@@ -279,6 +279,7 @@ class _LinkHostOverlayState extends State<LinkHostOverlay>
                   },
                   // Only length reaches the host; the server verifies the digits.
                   numberMatchLength: state.confirmationDigits,
+                  localConsentOnly: state.accessType == 'unattended',
                   onApprove: (code) async => state.approveConsent(code),
                   onDeny: () async => state.denyConsent(),
                 )));

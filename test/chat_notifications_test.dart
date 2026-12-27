@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -57,6 +59,131 @@ void main() {
   });
 
   group('ChatService notification & message deduplication', () {
+    test('logout drops cached history and ignores a late secret response', () async {
+      final service = ChatService.instance;
+      final client = _PendingHistory();
+      service.setCurrentUser('bob');
+      service.setChatsForTest([ChatItem.fromJson(const {'id': 'room'})]);
+      service.setMessagesForTest('room', 0, [
+        ChatMessage.fromJson(const {'id': 1, 'chat_id': 'room', 'body': 'old', 'kind': 'secret'}),
+      ]);
+      final pending = service.loadMessages(client, 'room');
+      service.disconnectWebSocket();
+      service.setCurrentUser('another');
+      client.history.complete([
+        {'id': 2, 'chat_id': 'room', 'body': 'late', 'kind': 'secret'},
+      ]);
+      await pending;
+      expect(service.chats, isEmpty);
+      expect(service.getMessages('room', 0), isEmpty);
+      expect(client.read, isFalse);
+    });
+
+    test('a token change on the same client drops history and ignores old replies', () async {
+      final service = ChatService.instance;
+      final client = _PendingHistory();
+      service.setCurrentUser('bob');
+      service.ensureConnected(client);
+      service.setActiveChat('room');
+      service.setChatsForTest([ChatItem.fromJson(const {'id': 'room'})]);
+      final pending = service.loadMessages(client, 'room');
+      service.ensureConnected(client);
+      expect(service.chats, hasLength(1));
+      client.token = 'new-fixture';
+      service.ensureConnected(client, true);
+      expect(service.chats, isEmpty);
+      client.history.complete([
+        {'id': 42, 'chat_id': 'room', 'kind': 'secret', 'body': 'old'},
+      ]);
+      await pending;
+      expect(service.getMessages('room', 0), isEmpty);
+      expect(client.read, isFalse);
+    });
+
+    test('leaving a topic before history arrives does not start secret expiry', () async {
+      final service = ChatService.instance;
+      for (final background in [true, false]) {
+        final client = _PendingHistory();
+        service.setForegroundState(true);
+        service.setActiveChat('room', 7);
+        final pending = service.loadMessages(client, 'room', topicId: 7);
+        if (background) {
+          service.setForegroundState(false);
+        } else {
+          service.setActiveChat('room', 8);
+        }
+        client.history.complete([
+          {'id': 1, 'chat_id': 'room', 'topic_id': 7, 'kind': 'secret', 'body': 'private'},
+        ]);
+        await pending;
+        expect(client.read, isFalse);
+        expect(service.getMessages('room', 7), isEmpty);
+      }
+    });
+
+    test('only live secrets remain in the open topic until expiry, a peer receipt or departure', () async {
+      final service = ChatService.instance;
+      final client = _PendingHistory();
+      service.setCurrentUser('bob');
+      service.setActiveChat('room');
+      final now = DateTime.now().toUtc();
+      Map<String, dynamic> secret(int id, int ttl) => {
+        'id': id, 'sender_id': 'bob', 'chat_id': 'room', 'kind': 'secret',
+        'body': 'private', 'secret_ttl_seconds': ttl, 'created_at': now.toIso8601String(),
+      };
+      client.history.complete([
+        secret(1, 60), secret(2, 1), secret(3, 60), secret(4, 0),
+        {...secret(5, 60), 'secret_read_at': now.toIso8601String()},
+        {'id': 6, 'chat_id': 'room', 'kind': 'text', 'body': 'public'},
+      ]);
+      await service.loadMessages(client, 'room');
+      Iterable<int> visible() => service.getMessages('room', 0).map((m) => m.id);
+      expect(visible(), [6, 3, 2, 1]);
+      service.onWebSocketEvent({
+        'type': 'chat.read_pointer', 'chat_id': 'room',
+        'payload': {'user_id': 'alice', 'last_read_id': 1},
+      });
+      expect(visible(), [6, 3, 2]);
+      final expired = Completer<void>();
+      void onChange() {
+        if (!visible().contains(2) && !expired.isCompleted) expired.complete();
+      }
+      service.addListener(onChange);
+      try {
+        await expired.future.timeout(const Duration(seconds: 4));
+      } finally {
+        service.removeListener(onChange);
+      }
+      expect(visible(), [6, 3]);
+      service.setActiveChat('room', 8);
+      expect(visible(), [6]);
+    });
+
+    test('a secret notice refreshes visible history without showing its content in notifications', () async {
+      final service = ChatService.instance;
+      final client = _PendingHistory();
+      service.ensureConnected(client);
+      service.setCurrentUser('bob');
+      service.setActiveChat('room');
+      service.onWebSocketEvent({
+        'type': 'chat.notify',
+        'chat_id': 'room',
+        'payload': {'kind': 'secret', 'message_id': 1},
+      });
+      expect(service.getMessages('room', 0), isEmpty);
+      expect(client.requests, 1);
+      client.history.complete([
+        {'id': 1, 'chat_id': 'room', 'kind': 'secret', 'body': 'private',
+         'secret_ttl_seconds': 60, 'created_at': DateTime.now().toUtc().toIso8601String()},
+      ]);
+      await Future<void>.delayed(Duration.zero);
+      expect(service.getMessages('room', 0).single.body, 'private');
+      expect(client.read, isTrue);
+      service.setForegroundState(false);
+      expect(service.getMessages('room', 0), isEmpty);
+      expect(localNotificationCalls.where((call) => call.method == 'show'), isEmpty);
+    });
+
     test('deduplicates repeated chat.message WS events by id and ignores self unread increment', () async {
       final chat = ChatItem.fromJson(const {
         'id': 'chat-dedup',
@@ -584,6 +711,30 @@ void main() {
       await tester.pump();
     });
   });
+}
+
+class _PendingHistory extends ApiClient {
+  _PendingHistory() : super(baseUrl: '', token: 'fixture');
+
+  final history = Completer<List<Map<String, dynamic>>>();
+  bool read = false;
+  int requests = 0;
+
+  @override
+  Future<List<Map<String, dynamic>>> getChatMessages(
+    String chatId, {
+    int topicId = 0,
+    int beforeId = 0,
+    int limit = 50,
+  }) {
+    requests++;
+    return history.future;
+  }
+
+  @override
+  Future<void> markChatRead(String chatId, int topicId, int lastReadId) async {
+    read = true;
+  }
 }
 
 class _ChatTestApiClient extends ApiClient {

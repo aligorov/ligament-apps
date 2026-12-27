@@ -162,7 +162,7 @@ void main() {
         peer: peer,
         debugLog: logs,
         send: (_) async {});
-    await session.start(offerSdp: _offer, iceServers: const []);
+    await session.start(consentGranted: true, offerSdp: _offer, iceServers: const []);
     final text = await content();
     expect(text, contains('event=link.start.failed'));
     expect(text, contains('phase=peer_start'));
@@ -185,7 +185,7 @@ void main() {
         send: (_) async {
           if (++sends == 1) throw const SocketException('private-error-secret');
         });
-    await session.start(offerSdp: _offer, iceServers: const []);
+    await session.start(consentGranted: true, offerSdp: _offer, iceServers: const []);
     final text = await content();
     expect(text, contains('phase=answer_send'));
     expect(text, contains('result=failed'));

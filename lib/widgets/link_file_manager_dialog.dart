@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import '../i18n/app_strings.dart';
 import '../services/link_windows_security.dart';
+import '../services/link_transfer_root.dart';
 
 /// Элемент файловой системы (локальный или удалённый)
 class FsEntry {
@@ -27,7 +28,7 @@ class FsEntry {
     final name = map['name']?.toString() ?? '';
     final isDir = map['is_dir'] == true;
     final size = (map['size'] as num?)?.toInt() ?? 0;
-    final modMs = (map['modified'] as num?)?.toInt();
+    final modMs = ((map['modified'] ?? map['mtime']) as num?)?.toInt();
     final sep = isWindows ? '\\' : '/';
     final fullPath = parentDir.endsWith(sep) || parentDir.endsWith('/') || parentDir.endsWith('\\')
         ? '$parentDir$name'
@@ -119,7 +120,6 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
   FsEntry? _selectedRemoteEntry;
   bool _isLoadingRemote = false;
   String? _remoteError;
-  List<String> _remoteDrives = [];
   String? _lastCompletedTransferId;
 
   StreamSubscription<Map<String, dynamic>>? _fsSub;
@@ -182,13 +182,21 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
       }
 
       final path = msg['path']?.toString() ?? '';
-      final parent = msg['parent']?.toString() ?? '';
-      final rawEntries = msg['entries'] as List<dynamic>? ?? [];
-      final rawDrives = msg['drives'] as List<dynamic>?;
-      if (rawDrives != null && rawDrives.isNotEmpty) {
-        _remoteDrives = rawDrives.map((e) => e.toString()).toList();
+      final requested = _remoteRequestPath.isEmpty
+          ? LinkTransferRoot.root
+          : _remoteRequestPath;
+      if (path != requested || !LinkTransferRoot.validPath(path)) {
+        _listRequestId = null;
+        if (mounted) {
+          setState(() {
+            _isLoadingRemote = false;
+            _remoteError = 'invalid_path';
+          });
+        }
+        return;
       }
-      final isWin = path.contains('\\') || path.contains(':');
+      final parent = LinkTransferRoot.parent(path);
+      final rawEntries = msg['entries'] as List<dynamic>? ?? [];
       final page = msg['page'] as int?;
       final totalPages = msg['total_pages'] as int?;
       final isFinal = msg['is_final'] == true || totalPages == null;
@@ -200,12 +208,15 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
 
       final entries = rawEntries
           .whereType<Map<String, dynamic>>()
-          .map((m) => FsEntry.fromMap(m, path, isWindows: isWin))
+          .where((m) => m['name'] is String &&
+              LinkTransferRoot.validName(m['name'] as String))
+          .map((m) => FsEntry.fromMap(m, path))
           .toList();
 
       if (mounted) {
         setState(() {
           _remotePath = path;
+          _remoteRequestPath = path;
           _remoteParent = parent;
           if (page == null || page == 0) {
             _remoteEntries = entries;
@@ -631,7 +642,6 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                       entries: _remoteEntries,
                       selectedEntry: _selectedRemoteEntry,
                       isLoading: _isLoadingRemote,
-                      drives: _remoteDrives,
                       errorMessage: _remoteError,
                       onNavigateUp: _navigateRemoteUp,
                       onRefresh: () => _requestRemoteList(_remoteRequestPath),
@@ -708,7 +718,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                 tooltip: strings.fileManagerUp,
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                onPressed: onNavigateUp,
+                onPressed: isRemote && _remoteParent.isEmpty ? null : onNavigateUp,
               ),
               IconButton(
                 icon: const Icon(Icons.refresh, size: 16),
@@ -753,12 +763,12 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  path.isEmpty ? (isRemote ? '(Roots / Drives)' : '/') : path,
+                  path.isEmpty ? (isRemote ? LinkTransferRoot.root : '/') : path,
                   style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              if (drives.isNotEmpty) ...[
+              if (!isRemote && drives.isNotEmpty) ...[
                 const SizedBox(width: 6),
                 Flexible(
                   child: SingleChildScrollView(
@@ -769,13 +779,7 @@ class _LinkFileManagerDialogState extends State<LinkFileManagerDialog> {
                     padding: const EdgeInsets.only(left: 4),
                     child: InkWell(
                       borderRadius: BorderRadius.circular(4),
-                      onTap: () {
-                        if (isRemote) {
-                          _requestRemoteList(d);
-                        } else {
-                          _loadLocalDirectory(d);
-                        }
-                      },
+                      onTap: () => _loadLocalDirectory(d),
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                         decoration: BoxDecoration(

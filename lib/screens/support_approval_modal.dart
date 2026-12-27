@@ -19,6 +19,8 @@ class SupportApprovalModal extends StatefulWidget {
   final Future<void> Function(String code)? onApprove;
   final Future<void> Function()? onDeny;
   final int? numberMatchLength;
+  // Only for the host's local, single-session confirmation. Never read from a prompt.
+  final bool localConsentOnly;
 
   const SupportApprovalModal({
     super.key,
@@ -27,6 +29,7 @@ class SupportApprovalModal extends StatefulWidget {
     this.onApprove,
     this.onDeny,
     this.numberMatchLength,
+    this.localConsentOnly = false,
   }) : assert((onApprove == null) == (onDeny == null));
 
   @override
@@ -105,10 +108,12 @@ class _SupportApprovalModalState extends State<SupportApprovalModal> {
       ? _expectedMatch.length
       : (widget.numberMatchLength ?? 0);
 
+  bool get _localConsent =>
+      _standalone && widget.localConsentOnly && _codeLength == 0;
   bool get _codeEntered =>
       !_expired &&
-      _codeLength > 0 &&
-      _codeController.text.trim().length == _codeLength;
+      (_localConsent ||
+          (_codeLength > 0 && _codeController.text.trim().length == _codeLength));
 
   Future<void> _approve() async {
     final watch = Stopwatch()..start();
@@ -432,7 +437,7 @@ class _SupportApprovalModalState extends State<SupportApprovalModal> {
                   ),
                 ),
               ),
-            ] else ...[
+            ] else if (!_localConsent) ...[
               // Кода нет — подтвердить нельзя (сервер тоже откажет).
               Container(
                 padding: const EdgeInsets.all(12),

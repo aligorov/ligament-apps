@@ -101,19 +101,19 @@ void main() {
 
   Future<void> reply(WidgetTester t,
       {String? id,
-      String path = '/remote',
+      String path = '/LigamentSupport',
       String? error,
       bool last = true}) async {
     replies.add({
       'type': 'fs_list_ack',
       'req_id': id ?? commands.last['req_id'],
       'path': path,
-      'parent': path == '/remote/docs' ? '/remote' : '/',
+      'parent': '/outside', // The client derives the parent from the virtual path.
       'entries': [
         {'is_dir': true, 'name': 'docs'},
         {'name': 'remote.txt', 'size': 78}
       ],
-      'drives': ['/remote', '/disk2'],
+      'drives': ['/LigamentSupport', '/disk2'],
       'is_final': last,
       'page': 0,
       'total_pages': last ? 1 : 2,
@@ -148,25 +148,34 @@ void main() {
     await tap(t, find.text('remote.txt'));
     await tap(t, find.byTooltip('Скачать на локальный ПК'));
     expect(transfers,
-        ['up /work/local.txt /remote', 'down /remote/remote.txt /work']);
+        ['up /work/local.txt /LigamentSupport', 'down /LigamentSupport/remote.txt /work']);
     await twice(t, 'docs');
-    expect(commands.last['path'], '/remote/docs');
-    await reply(t, path: '/remote/docs');
+    expect(commands.last['path'], '/LigamentSupport/docs');
+    await reply(t, path: '/LigamentSupport/docs');
     await tap(t, find.byTooltip('Вверх').last);
-    expect(commands.last['path'], '/remote');
+    expect(commands.last['path'], '/LigamentSupport');
     await reply(t);
     await tap(t, find.byTooltip('Обновить').last);
-    expect(commands.last['path'], '/remote');
+    expect(commands.last['path'], '/LigamentSupport');
     await reply(t);
-    await tap(t, find.text('/disk2'));
-    expect(commands.last['path'], '/disk2');
-    await reply(t, path: '/disk2');
+    expect(find.text('/disk2'), findsNothing);
+    final up = find.ancestor(of: find.byIcon(Icons.arrow_upward).last,
+        matching: find.byType(IconButton));
+    expect(t.widget<IconButton>(up).onPressed, isNull);
     if (!Platform.isWindows) {
       await tap(t, find.text('/').first);
       expect(find.text('work'), findsOneWidget);
     }
     await tap(t, find.byTooltip('Закрыть'));
     expect(find.byType(LinkFileManagerDialog), findsNothing);
+  });
+
+  testWidgets('FILE rejects remote drive paths and unrequested roots', (t) async {
+    await open(t);
+    await reply(t, path: '/outside');
+    expect(find.textContaining('invalid_path'), findsOneWidget);
+    expect(find.text('/disk2'), findsNothing);
+    expect(find.text('remote.txt'), findsNothing);
   });
 
   testWidgets(
@@ -188,7 +197,7 @@ void main() {
             hasLength(remote && ok ? 1 : 0));
       }
     }
-    expect(commands.last['path'], '/remote');
+    expect(commands.last['path'], '/LigamentSupport');
     expect(commands.last['name'], 'remote-dir');
     replies.add({
       'type': 'fs_action_ack',
@@ -212,7 +221,7 @@ void main() {
       expect(commands.where((m) => m['type'] == 'fs_delete'),
           hasLength(ok ? 1 : 0));
     }
-    expect(commands.last['path'], '/remote/remote.txt');
+    expect(commands.last['path'], '/LigamentSupport/remote.txt');
   });
 
   for (final remote in [false, true]) {
@@ -255,7 +264,7 @@ void main() {
     await tap(t, find.text('Обновить'));
     await tap(t, find.text('local.txt'));
     final first = commands.last['req_id'] as String;
-    await tap(t, find.text('/disk2'));
+    await twice(t, 'docs');
     await reply(t, id: first, path: '/old');
     expect(find.text('/old'), findsNothing);
     await reply(t, error: 'directory_not_found');
@@ -265,8 +274,8 @@ void main() {
         matching: find.byType(ElevatedButton));
     expect(t.widget<ElevatedButton>(up).onPressed, isNull);
     await tap(t, find.text('Обновить'));
-    expect(commands.last['path'], '/disk2');
-    await reply(t, path: '/disk2', last: false);
+    expect(commands.last['path'], '/LigamentSupport/docs');
+    await reply(t, path: '/LigamentSupport/docs', last: false);
     await t.pump(const Duration(seconds: 9));
     expect(find.textContaining('Таймаут'), findsOneWidget);
     ready = false;
@@ -275,7 +284,7 @@ void main() {
         findsOneWidget);
     ready = true;
     await tap(t, find.text('Обновить'));
-    await reply(t, path: '/disk2');
+    await reply(t, path: '/LigamentSupport/docs');
     expect(t.widget<ElevatedButton>(up).onPressed, isNotNull);
   });
 }

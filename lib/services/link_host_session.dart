@@ -16,11 +16,11 @@ import 'link_host_readiness.dart';
 import 'link_host_recorder.dart';
 import 'link_spool_storage.dart';
 import 'link_windows_security.dart';
+import 'link_transfer_root.dart';
 import 'debug_log_service.dart';
 import 'support_service.dart'
     show
         SupportChatMessage,
-        resolveNonCollidingFilePath,
         supportDebugMessageType;
 import '../models/link_control_messages.dart';
 import '../models/link_display.dart';
@@ -168,9 +168,12 @@ class LinkHostSession {
     });
 
     try {
+      if (!consentGranted) {
+        await _reject('host_consent_denied');
+        return;
+      }
       if (confirmationRequired) {
-        if (!consentGranted ||
-            !RegExp(r'^(?:[0-9]{2}|[0-9]{3}|[0-9]{6})$')
+        if (!RegExp(r'^(?:[0-9]{2}|[0-9]{3}|[0-9]{4}|[0-9]{6})$')
                 .hasMatch(confirmationCode)) {
           await _reject('number_matching_required');
           return;
@@ -215,7 +218,7 @@ class LinkHostSession {
       }
       final mediaLines = offerSdp.split(RegExp(r'\r?\n'));
       if (!mediaLines.any((line) => line.startsWith('m=video ')) ||
-          ((accessMode == 'control' || accessMode == 'full_control') &&
+          (accessMode == 'control' &&
               !mediaLines.any((line) => line.startsWith('m=application ')))) {
         await _reject('invalid_offer_media');
         return;
@@ -227,7 +230,7 @@ class LinkHostSession {
       final answer = await peer.start(
         offerSdp: offerSdp,
         iceServers: iceServers,
-        allowControl: accessMode == 'control' || accessMode == 'full_control',
+        allowControl: accessMode == 'control',
         onCandidate: (candidate) => unawaited(_sendCandidate(candidate)),
         onFailure: () => unawaited(_reject('host_media_failed')),
       );
@@ -530,14 +533,12 @@ class LinkHostWorkerState extends ChangeNotifier {
     final trimmedOperator = operator.trim();
     operatorName = String.fromCharCodes(trimmedOperator.runes.take(96));
     accessType = type;
-    confirmationDigits = digits;
+    confirmationDigits = type == 'unattended' ? 0 : digits;
     recordingEnabled = recording;
     recordingInterrupted = false;
     recordingMandatory = mandatoryRecording;
     recordingReason = policyReason;
-    phase = type == 'attended'
-        ? LinkHostWorkerPhase.awaitingConsent
-        : LinkHostWorkerPhase.connecting;
+    phase = LinkHostWorkerPhase.awaitingConsent;
     notifyListeners();
   }
 
@@ -573,7 +574,9 @@ class LinkHostWorkerState extends ChangeNotifier {
         _consent?.isCompleted != false) {
       return;
     }
-    if (!RegExp(r'^(?:[0-9]{2}|[0-9]{3}|[0-9]{4}|[0-9]{6})$').hasMatch(code) ||
+    if (accessType == 'unattended') {
+      if (code.isNotEmpty) return;
+    } else if (!RegExp(r'^(?:[0-9]{2}|[0-9]{3}|[0-9]{4}|[0-9]{6})$').hasMatch(code) ||
         code.length != confirmationDigits) {
       return;
     }
@@ -1119,24 +1122,22 @@ Future<void> _runConnectedLinkHostWorker(
     }
   });
   try {
-    final consentGranted = accessType == 'attended'
-        ? await Future.any<bool>([
-            state.awaitConsent(),
-            session.done.then((_) => false),
-          ])
-        : false;
-    if (accessType == 'attended') {
-      DebugLogService.instance.record(
-          consentGranted ? 'link.consent.allowed' : 'link.consent.denied');
-    }
+    // The catalog flag is a remote policy, never a local grant. The
+    // worker has no persistent local approval. Ask once for this session.
+    final consentGranted = await Future.any<bool>([
+      state.awaitConsent(),
+      session.done.then((_) => false),
+    ]);
+    DebugLogService.instance.record(
+        consentGranted ? 'link.consent.allowed' : 'link.consent.denied');
     if (session.isClosed ||
         state.phase == LinkHostWorkerPhase.closing ||
-        (accessType == 'attended' && !consentGranted)) {
+        !state.consentUiAvailable ||
+        !consentGranted) {
       if (!session.isClosed) {
-        await session.reject(
-            accessType == 'attended' && !state.consentUiAvailable
-                ? 'host_ui_unavailable'
-                : 'host_consent_denied');
+        await session.reject(!state.consentUiAvailable
+            ? 'host_ui_unavailable'
+            : 'host_consent_denied');
       }
     } else {
       final enteredCode = state.confirmationCode;
@@ -1218,8 +1219,9 @@ class _LinkActiveFileDownload {
     required this.totalSize,
     required this.totalChunks,
     this.expectedChecksum,
-    this.targetDirectory,
-    this.partFile,
+    required this.root,
+    required this.targetDirectory,
+    required this.partFile,
     this.sink,
     this.hashOutput,
     this.hashInput,
@@ -1230,8 +1232,9 @@ class _LinkActiveFileDownload {
   final int totalSize;
   final int totalChunks;
   final String? expectedChecksum;
-  final String? targetDirectory;
-  final File? partFile;
+  final LinkTransferRoot root;
+  final String targetDirectory;
+  final File partFile;
   final IOSink? sink;
   final _DigestAccumulator? hashOutput;
   final ByteConversionSink? hashInput;
@@ -1244,7 +1247,7 @@ class _LinkActiveFileDownload {
       await sink?.close();
     } catch (_) {}
     try {
-      await partFile?.delete();
+      root.discardUpload(partFile);
     } catch (_) {}
   }
 }
@@ -1376,6 +1379,15 @@ class FlutterLinkHostPeer implements LinkHostPeer {
   bool _switchingScreen = false;
   bool _pendingScreenSwitch = false;
   String? _pendingScreenId;
+  LinkTransferRoot? _transferRoot;
+
+  LinkTransferRoot get _files {
+    if (_closed || !_allowControl || !policy.allowFileTransfer) {
+      throw const LinkFileError('policy_denied');
+    }
+    return _transferRoot ?? (throw const LinkFileError('storage_unavailable'));
+  }
+
   final Map<String, _LinkActiveFileDownload> _activeDownloads = {};
   final Set<String> _outgoingFiles = {};
   final List<Map<String, dynamic>> _pendingChatMessages = [];
@@ -1918,6 +1930,13 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     required void Function() onFailure,
   }) async {
     _allowControl = allowControl;
+    if (allowControl && policy.allowFileTransfer) {
+      try {
+        _transferRoot = await LinkTransferRoot.forUser();
+      } catch (_) {
+        _transferRoot = null;
+      }
+    }
     if (allowControl && policy.display.available) {
       int? lastCommand;
       String? lastPhase;
@@ -2340,6 +2359,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
           id.isNotEmpty &&
           filename is String &&
           filename.isNotEmpty &&
+          (input['dest_dir'] == null || input['dest_dir'] is String) &&
           (size == null ||
               (size is int && size >= 0 && size <= _maxFileTransferBytes)) &&
           (chunks == null ||
@@ -2528,10 +2548,8 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         unawaited(_handleFsList(input));
       } else if (type == 'fs_download_start') {
         unawaited(_handleFsDownloadStart(input));
-      } else if (type == 'fs_delete') {
-        _handleFsDelete(input);
-      } else if (type == 'fs_mkdir') {
-        _handleFsMkdir(input);
+      } else if (type == 'fs_delete' || type == 'fs_mkdir') {
+        _handleFsAction(input);
       } else if (type == 'clipboard_set') {
         final text = input['text']?.toString() ?? '';
         if (text.length <= LinkSessionPolicy.maxClipboardLength &&
@@ -2771,7 +2789,10 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         'file_${DateTime.now().millisecondsSinceEpoch}';
     final size = (input['size'] as num?)?.toInt() ?? 0;
     final totalChunks = (input['total_chunks'] as num?)?.toInt() ?? 1;
-    final destDir = input['dest_dir']?.toString();
+    final requested = input['dest_dir'] as String?;
+    final destDir = requested == null || requested.isEmpty
+        ? LinkTransferRoot.root
+        : requested;
     if (size < 0 ||
         size > _maxFileTransferBytes ||
         (totalChunks <= 0 && size != 0) ||
@@ -2785,18 +2806,28 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       return;
     }
     File? partFile;
+    late final LinkTransferRoot root;
     IOSink? sink;
     _DigestAccumulator? hashOutput;
     ByteConversionSink? hashInput;
     try {
-      final tempDir = Directory.systemTemp;
-      partFile = File('${tempDir.path}${Platform.pathSeparator}link_dl_${DateTime.now().microsecondsSinceEpoch}.part');
+      root = _files;
+      partFile = root.beginUpload(destDir, filename);
       sink = partFile.openWrite(mode: FileMode.write);
       hashOutput = _DigestAccumulator();
       hashInput = crypto.sha256.startChunkedConversion(hashOutput);
     } catch (e) {
-      _peerLog('link.exception', error: e, fields: {'phase': 'file_start_sink', 'result': 'failed'});
-      _sendControlJson({'type': 'file_ack', 'transfer_id': transferId, 'ok': false});
+      if (partFile != null) {
+        try {
+          root.discardUpload(partFile);
+        } catch (_) {}
+      }
+      _sendControlJson({
+        'type': 'file_ack',
+        'transfer_id': transferId,
+        'ok': false,
+        'error': LinkFileError.publicCode(e),
+      });
       return;
     }
 
@@ -2806,6 +2837,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       totalSize: size,
       totalChunks: totalChunks,
       expectedChecksum: input['checksum']?.toString(),
+      root: root,
       targetDirectory: destDir,
       partFile: partFile,
       sink: sink,
@@ -2823,7 +2855,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       'filename': filename,
       'size_bytes': size,
       'total_chunks': totalChunks,
-      'dest_dir': destDir ?? '',
+      'dest_dir': destDir,
       'sender': input['sender']?.toString() ?? 'operator',
     });
   }
@@ -2881,9 +2913,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     if (_closed || dl.receivedBytes != dl.totalSize ||
         dl.receivedChunks != dl.totalChunks ||
         (checksum != null && checksum != computedChecksum)) {
-      try {
-        if (dl.partFile != null && await dl.partFile!.exists()) await dl.partFile!.delete();
-      } catch (_) {}
+      await dl.discard();
       _sendControlJson({
         'type': 'file_ack',
         'transfer_id': transferId,
@@ -2898,33 +2928,8 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       return;
     }
 
-    String? targetPath;
     try {
-      String dirPath = dl.targetDirectory ?? '';
-      if (dirPath.isEmpty) {
-        final home = Platform.environment['USERPROFILE'] ??
-            Platform.environment['HOME'] ??
-            Directory.systemTemp.path;
-        dirPath = '$home${Platform.pathSeparator}Downloads${Platform.pathSeparator}LigamentSupport';
-      }
-      final dir = Directory(dirPath);
-      if (!await dir.exists()) {
-        await dir.create(recursive: true);
-      }
-      targetPath = resolveNonCollidingFilePath(dir.path, dl.filename);
-      final part = dl.partFile;
-      if (part == null || _closed) throw StateError('transfer_interrupted');
-      await part.rename(targetPath);
-      if (!kIsWeb && Platform.isWindows) {
-        try {
-          await File('$targetPath:Zone.Identifier')
-              .writeAsString('[ZoneTransfer]\r\nZoneId=3\r\n');
-        } catch (error) {
-          _peerLog('link.exception',
-              error: error,
-              fields: {'phase': 'handle_file_end', 'result': 'failed'});
-        }
-      }
+      _files.finishUpload(dl.partFile, dl.targetDirectory, dl.filename);
       _sendControlJson({
         'type': 'file_ack',
         'transfer_id': transferId,
@@ -2935,7 +2940,6 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         'direction': 'incoming',
         'filename': dl.filename,
         'size_bytes': dl.receivedBytes,
-        'target_path': targetPath,
         'checksum': dl.expectedChecksum ?? '',
         'result': 'ok',
       });
@@ -2949,171 +2953,50 @@ class FlutterLinkHostPeer implements LinkHostPeer {
         'filename': dl.filename,
         'result': 'fail',
       });
-      if (dl.partFile != null) {
-        try {
-          if (await dl.partFile!.exists()) await dl.partFile!.delete();
-        } catch (_) {}
-      }
+      await dl.discard();
       _sendControlJson({
         'type': 'file_ack',
         'transfer_id': transferId,
         'ok': false,
+        'error': LinkFileError.publicCode(error),
       });
     }
   }
 
   Future<void> _handleFsList(Map<String, dynamic> input) async {
     final reqId = (input['req_id'] ?? input['request_id'])?.toString();
-    if (!policy.allowFileTransfer) {
-      _sendControlJson({
-        'type': 'fs_list_ack',
-        'req_id': reqId,
-        'request_id': reqId,
-        'ok': false,
-        'error': 'policy_denied',
-      });
-      return;
-    }
-    final rawPath = input['path']?.toString().trim() ?? '';
-    final List<String> drives = [];
-    if (!kIsWeb && Platform.isWindows) {
-      drives.addAll(LinkWindowsSecurity.getWindowsDrives());
-    } else if (!kIsWeb) {
-      drives.add('/');
-    }
-
-    String targetPath = rawPath;
-    if (targetPath.isEmpty) {
-      if (!kIsWeb && Platform.isWindows) {
-        if (Directory(r'C:\Users').existsSync()) {
-          targetPath = r'C:\Users';
-        } else {
-          final sysDrive = Platform.environment['SystemDrive'] ??
-              (drives.isNotEmpty ? drives.first.replaceAll('\\', '') : 'C:');
-          final usersDir = '$sysDrive\\Users';
-          targetPath = Directory(usersDir).existsSync()
-              ? usersDir
-              : (drives.isNotEmpty ? drives.first : r'C:\');
-        }
-      } else if (!kIsWeb) {
-        targetPath = Platform.environment['HOME'] ?? '/';
-      } else {
-        targetPath = '/';
-      }
-    } else if (!kIsWeb &&
-        Platform.isWindows &&
-        RegExp(r'^[A-Za-z]:$').hasMatch(targetPath)) {
-      targetPath = '$targetPath\\';
-    }
-
+    final requested = input['path'] as String?;
+    final path = requested == null || requested.isEmpty
+        ? LinkTransferRoot.root
+        : requested;
+    final channel = _control;
     try {
-      final dir = Directory(targetPath);
-      if (!dir.existsSync()) {
+      final entries = await _files.list(path);
+      if (_closed || !identical(channel, _control)) return;
+      const batchSize = 100;
+      final totalPages = max(1, (entries.length / batchSize).ceil());
+      for (var page = 0; page < totalPages; page++) {
+        final start = page * batchSize;
         _sendControlJson({
           'type': 'fs_list_ack',
           'req_id': reqId,
           'request_id': reqId,
-          'path': targetPath,
-          'drives': drives,
-          'entries': <Map<String, dynamic>>[],
-          'ok': false,
-          'error': 'directory_not_found',
-        });
-        return;
-      }
-
-      final entries = <Map<String, dynamic>>[];
-      // Асинхронное перечисление с изолированной обработкой ошибок каждого элемента,
-      // чтобы junction points (All Users, Default User) и защищенные профили не срывали листинг
-      try {
-        await for (final entity
-            in dir.list(followLinks: false).handleError((_) {})) {
-          try {
-            final isDir = entity is Directory;
-            int size = 0;
-            int mtime = 0;
-            try {
-              final stat = await entity.stat();
-              size = isDir ? 0 : stat.size;
-              mtime = stat.modified.millisecondsSinceEpoch;
-            } catch (_) {}
-            final name = entity.path
-                .split(RegExp(r'[\\/]'))
-                .lastWhere((s) => s.isNotEmpty, orElse: () => '');
-            if (name.isNotEmpty) {
-              entries.add({
-                'name': name,
-                'is_dir': isDir,
-                'size': size,
-                'mtime': mtime,
-              });
-            }
-          } catch (_) {}
-        }
-      } catch (_) {}
-
-      entries.sort((a, b) {
-        final aDir = a['is_dir'] == true;
-        final bDir = b['is_dir'] == true;
-        if (aDir != bDir) return aDir ? -1 : 1;
-        return (a['name'] as String)
-            .toLowerCase()
-            .compareTo((b['name'] as String).toLowerCase());
-      });
-
-      String? parentPath;
-      final parentDir = dir.parent;
-      if (parentDir.path != dir.path) {
-        parentPath = parentDir.path;
-      }
-
-      // Пагинация списка файлов порциями по 150 элементов во избежание превышения SCTP MTU WebRTC
-      const batchSize = 150;
-      if (entries.isEmpty) {
-        _sendControlJson({
-          'type': 'fs_list_ack',
-          'req_id': reqId,
-          'request_id': reqId,
-          'path': dir.path,
-          'parent': parentPath,
-          'drives': drives,
-          'entries': <Map<String, dynamic>>[],
-          'page': 0,
-          'total_pages': 1,
-          'is_final': true,
+          'path': path,
+          'parent': LinkTransferRoot.parent(path),
+          'entries': entries.sublist(start, min(start + batchSize, entries.length)),
+          'page': page,
+          'total_pages': totalPages,
+          'is_final': page == totalPages - 1,
           'ok': true,
         });
-      } else {
-        final totalPages = (entries.length / batchSize).ceil();
-        for (int p = 0; p < totalPages; p++) {
-          final start = p * batchSize;
-          final end = min(start + batchSize, entries.length);
-          final batch = entries.sublist(start, end);
-          _sendControlJson({
-            'type': 'fs_list_ack',
-            'req_id': reqId,
-            'request_id': reqId,
-            'path': dir.path,
-            'parent': parentPath,
-            'drives': drives,
-            'entries': batch,
-            'page': p,
-            'total_pages': totalPages,
-            'is_final': p == totalPages - 1,
-            'ok': true,
-          });
-        }
       }
-    } catch (e) {
+    } catch (error) {
       _sendControlJson({
         'type': 'fs_list_ack',
         'req_id': reqId,
         'request_id': reqId,
-        'path': targetPath,
-        'drives': drives,
-        'entries': <Map<String, dynamic>>[],
         'ok': false,
-        'error': e.toString(),
+        'error': LinkFileError.publicCode(error),
       });
     }
   }
@@ -3132,7 +3015,7 @@ class FlutterLinkHostPeer implements LinkHostPeer {
       _peerLog('link.exception', error: error,
           fields: {'phase': 'download_file', 'result': 'failed'});
       if (_outgoingFiles.contains(transferId)) {
-        _sendControlJson({'type': 'file_reject', 'transfer_id': transferId, 'reason': 'read_failed'});
+        _sendControlJson({'type': 'file_reject', 'transfer_id': transferId, 'reason': LinkFileError.publicCode(error)});
       }
     } finally {
       _outgoingFiles.remove(transferId);
@@ -3140,45 +3023,34 @@ class FlutterLinkHostPeer implements LinkHostPeer {
   }
 
   Future<void> _sendRequestedFile(String transferId, String remotePath) async {
-    final file = File(remotePath);
-    if (!await file.exists()) {
-      _sendControlJson({'type': 'file_reject', 'transfer_id': transferId, 'reason': 'not_found'});
-      return;
-    }
-    final totalSize = await file.length();
-    if (!_outgoingFiles.contains(transferId)) return;
-    if (totalSize > _maxFileTransferBytes) {
-      _sendControlJson({'type': 'file_reject', 'transfer_id': transferId, 'reason': 'file_too_large'});
-      return;
-    }
-
-    final filename = file.uri.pathSegments.where((s) => s.isNotEmpty).last;
-    const chunkSize = 32768;
-    final totalChunks = (totalSize / chunkSize).ceil();
-
-    _sendControlJson({
-      'type': 'file_start',
-      'transfer_id': transferId,
-      'filename': filename,
-      'size': totalSize,
-      'total_chunks': totalChunks,
-      'sender': 'host',
-    });
-    _peerLog('link.file_transfer.download_start', fields: {
-      'transfer_id': transferId,
-      'direction': 'outgoing',
-      'source_path': remotePath,
-      'filename': filename,
-      'size_bytes': totalSize,
-    });
-
-    final raf = await file.open(mode: FileMode.read);
-    final hashOutput = _DigestAccumulator();
-    final hashInput = crypto.sha256.startChunkedConversion(hashOutput);
-
-    int sentBytes = 0;
-    int chunkIndex = 0;
+    final raf = _files.openDownload(remotePath);
     try {
+      final totalSize = raf.lengthSync();
+      if (!_outgoingFiles.contains(transferId)) return;
+      if (totalSize > _maxFileTransferBytes) {
+        throw const LinkFileError('file_too_large');
+      }
+      final filename = remotePath.split('/').last;
+      const chunkSize = 32768;
+      final totalChunks = (totalSize / chunkSize).ceil();
+      _sendControlJson({
+        'type': 'file_start',
+        'transfer_id': transferId,
+        'filename': filename,
+        'size': totalSize,
+        'total_chunks': totalChunks,
+        'sender': 'host',
+      });
+      _peerLog('link.file_transfer.download_start', fields: {
+        'transfer_id': transferId,
+        'direction': 'outgoing',
+        'size_bytes': totalSize,
+      });
+
+      final hashOutput = _DigestAccumulator();
+      final hashInput = crypto.sha256.startChunkedConversion(hashOutput);
+      int sentBytes = 0;
+      int chunkIndex = 0;
       while (sentBytes < totalSize && _outgoingFiles.contains(transferId)) {
         final toRead = min(chunkSize, totalSize - sentBytes);
         final chunkBytes = await raf.read(toRead);
@@ -3227,82 +3099,28 @@ class FlutterLinkHostPeer implements LinkHostPeer {
     }
   }
 
-  void _handleFsDelete(Map<String, dynamic> input) {
-    if (!policy.allowFileTransfer) return;
+  void _handleFsAction(Map<String, dynamic> input) {
     final reqId = (input['req_id'] ?? input['request_id'])?.toString();
-    final path = input['path']?.toString() ?? '';
-    if (path.isEmpty) return;
+    final path = input['path'] as String;
+    final mkdir = input['type'] == 'fs_mkdir';
+    String? error;
     try {
-      final f = File(path);
-      if (f.existsSync()) {
-        f.deleteSync();
+      if (mkdir) {
+        _files.mkdir(path, input['name'] as String);
       } else {
-        final d = Directory(path);
-        if (!d.existsSync()) throw const FileSystemException('Target not found');
-        d.deleteSync(recursive: true);
+        _files.delete(path);
       }
-      _sendControlJson({
-        'type': 'fs_action_ack',
-        'req_id': reqId,
-        'request_id': reqId,
-        'action': 'delete',
-        'path': path,
-        'ok': true,
-      });
     } catch (e) {
-      _sendControlJson({
-        'type': 'fs_action_ack',
-        'req_id': reqId,
-        'request_id': reqId,
-        'action': 'delete',
-        'path': path,
-        'ok': false,
-        'error': e.toString(),
-      });
+      error = LinkFileError.publicCode(e);
     }
-  }
-
-  void _handleFsMkdir(Map<String, dynamic> input) {
-    if (!policy.allowFileTransfer) return;
-    final reqId = (input['req_id'] ?? input['request_id'])?.toString();
-    final path = input['path']?.toString() ?? '';
-    final name = input['name']?.toString() ?? '';
-    if (path.isEmpty || name.isEmpty) return;
-    try {
-      final parent = Directory(path);
-      if (!parent.existsSync()) throw const FileSystemException('Folder not found');
-      final newDir = Directory('$path${Platform.pathSeparator}$name');
-      if (newDir.existsSync()) {
-        _sendControlJson({
-          'type': 'fs_action_ack',
-          'req_id': reqId,
-          'request_id': reqId,
-          'action': 'mkdir',
-          'ok': false,
-          'error': 'folder_exists',
-        });
-        return;
-      }
-      newDir.createSync();
-      _sendControlJson({
-        'type': 'fs_action_ack',
-        'req_id': reqId,
-        'request_id': reqId,
-        'action': 'mkdir',
-        'path': newDir.path,
-        'ok': true,
-      });
-    } catch (e) {
-      _sendControlJson({
-        'type': 'fs_action_ack',
-        'req_id': reqId,
-        'request_id': reqId,
-        'action': 'mkdir',
-        'path': path,
-        'ok': false,
-        'error': e.toString(),
-      });
-    }
+    _sendControlJson({
+      'type': 'fs_action_ack',
+      'req_id': reqId,
+      'request_id': reqId,
+      'action': mkdir ? 'mkdir' : 'delete',
+      'ok': error == null,
+      if (error != null) 'error': error,
+    });
   }
 
   Future<MediaStream> _captureScreen() async {

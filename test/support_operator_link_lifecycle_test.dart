@@ -1649,7 +1649,7 @@ void main() {
       'type': 'fs_list_ack',
       'req_id': native.sent('fs_list').last['req_id'],
       'ok': true,
-      'path': '/remote',
+      'path': '/LigamentSupport',
       'parent': '/',
       'entries': [
         {'name': 'remote.txt', 'size': 4}
@@ -1751,7 +1751,7 @@ void main() {
     await press(tester, find.byTooltip('Отправить на удалённый ПК'));
     await pumpSteps(tester);
     final start = native.sent('file_start').single;
-    expect(start['dest_dir'], '/remote');
+    expect(start['dest_dir'], '/LigamentSupport');
     expect(
         utf8.decode(
             base64Decode(native.sent('file_chunk').single['data'] as String)),
